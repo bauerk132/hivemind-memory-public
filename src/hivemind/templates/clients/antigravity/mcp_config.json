@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "hivemind": {
+      "command": "{{PYTHON}}",
+      "args": ["-m", "hivemind", "serve"],
+      "env": {
+        "HIVEMIND_HOME": "{{HIVEMIND_HOME}}",
+        "HIVEMIND_AGENT": "antigravity"
+      }
+    }
+  }
+}

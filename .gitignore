@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+# never commit a live memory store or index
+.hivemind/
+*.db
+*.db-wal
+*.db-shm
+.env

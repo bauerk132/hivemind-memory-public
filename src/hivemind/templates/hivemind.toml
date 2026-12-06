@@ -1,0 +1,136 @@
+# Hivemind config: ~/.hivemind/hivemind.toml (env overrides: HIVEMIND_EMBEDDER, HIVEMIND_LLM, HIVEMIND_READ_ONLY)
+timezone = "America/New_York"
+strict_agents = true      # reject writes from agent ids not listed under [agents] (ids are audit labels)
+strict_projects = false   # true = only projects listed under [projects] (plus _global) accept writes
+
+[retrieval]
+embedder = "fastembed"     # fastembed (local, free, offline after `hivemind models pull`) | hash (zero deps) | ollama | voyage | openai
+# embed_model = "BAAI/bge-small-en-v1.5"   # fastembed default; ollama e.g. "nomic-embed-text"
+top_k = 8
+rrf_k = 60                 # Reciprocal Rank Fusion constant (BM25 + vector legs)
+# min_similarity = 0.1     # vector hits below this are dropped (default: calibrated per embedder)
+dedupe_threshold = 0.92
+# related_threshold = 0.65 # cross-link as "possible conflict" at/above this (default: calibrated per embedder)
+chunk_chars = 1400
+chunk_overlap = 200
+sync_interval = 15         # seconds between file re-scans while serving
+
+[retrieval.half_life_days]  # recency decay; 0 = never decays
+episode = 14
+handoff = 30
+fact = 180
+gotcha = 365
+decision = 0
+preference = 0
+summary = 0
+reference = 0
+
+[llm]
+enabled = false            # true = server-side Claude calls (ANTHROPIC_API_KEY, billed per token)
+
+[llm.roles]
+scribe = "claude-haiku-5-5"    # contextual chunk headers, rerank, query expansion, ADK extraction, episode compression
+advisor = "claude-sonnet-5-5"  # reviews consolidation proposals with fresh context
+planner = "claude-opus-5-5"    # writes consolidation plans / summaries
+
+[llm.features]               # each one is off until you turn it on
+contextualize_chunks = false   # Haiku writes a one-line context per chunk at index time
+rerank = false                 # Haiku reranks the top results
+query_expansion = false        # Haiku adds 2-3 paraphrases to the query
+
+# ---------------------------------------------------------------- agents
+# Family ids; suffixes are allowed (claude-primary, claude-secondary, claude-desktop, chatgpt-desktop, adk:<app>).
+# label = the value used for "Assistant / Account" / "Next owner" in the Notion Nightly Handoff Log.
+[agents.claude]
+label = "Claude"
+[agents.chatgpt]
+label = "ChatGPT"
+[agents.codex]
+label = "Codex"
+[agents.opencode]
+label = "OpenCode"
+[agents.antigravity]
+label = "Antigravity"
+[agents.owner]
+label = "the operator"
+[agents.adk]
+label = "ADK"   # not an option in the Notion log yet: add it there, or change this label
+
+# ---------------------------------------------------------------- projects
+# maintainer = the ONLY agent that may write the project's `summary` (the operator decides; empty = the operator only).
+#   The nightly job asks the maintainer to refresh the summary (see [nightly.maintainer_commands]).
+# paths = folders that map to this project (Claude Code hook infers the project from cwd).
+# names = folder names that map to this project wherever the repo lives (fallback when paths don't match).
+[projects.example]
+maintainer = ""
+paths = []
+names = ["example"]
+
+[notion]
+# handoff_log = "collection://<your-data-source-id>"
+default_project = "Other"
+# token: `hivemind secrets set notion-token` (OS keychain). Never put it in this file.
+
+# ---------------------------------------------------------------- nightly job
+# `hivemind schedule install` runs `hivemind nightly` daily on this laptop:
+# sync → summary maintainer → backup → Notion report row (🐝, via the API) → recap email ([email] below).
+# Nothing here uses Notion AI credits.
+[nightly]
+time = "03:30"              # laptop local time; late-night sessions count toward the right day
+report_after_hour = 20      # manual runs after 8 PM report today; earlier runs report yesterday
+rows = "fill-gaps"          # fill-gaps: also add rows for agents that didn't log their own | all | none
+report_project = "Agent operations"
+report_assistant = ""       # blank = leave "Assistant / Account" empty on the report row
+maintainer_timeout = 1800   # seconds
+
+[nightly.maintainer_commands]
+# The maintainer instructions are piped in on stdin (or put "{prompt}" in an argument instead).
+# Use a full path if the scheduler can't find the binary.
+# Add your own approved maintainer command here.
+
+# ---------------------------------------------------------------- backups (memories are kept forever)
+[backup]
+enabled = false
+targets = ["auto"]          # auto = OneDrive and Google Drive folders on this machine; or ["~/OneDrive", "/Volumes/USB"]
+local_dir = "~/HivemindBackups"   # snapshots on this laptop too (outside the live data folder)
+folder_name = "Hivemind Backups"
+keep_daily = 30             # daily snapshots kept 30 days
+keep_monthly = 0            # 0 = monthly snapshots kept forever
+
+# ---------------------------------------------------------------- nightly recap email (sent by this laptop)
+# Built by the nightly job and sent through Gmail: no Notion agent, no Notion AI credits.
+# One-time: turn on 2-Step Verification, create an app password (myaccount.google.com/apppasswords),
+# then `hivemind secrets set gmail-app-password`. Preview any day with `hivemind recap --date YYYY-MM-DD`.
+[email]
+enabled = false
+from = ""
+to = ""
+smtp_host = "smtp.gmail.com"
+smtp_port = 587
+writer = "claude"           # writes the 2–5 line "Short version": claude (Haiku) | codex | opencode | none
+writer_timeout = 180        # seconds; if the writer fails, the email still goes out without the short version
+skip_quiet_days = false     # true = no email when nothing happened and nothing needs you
+
+[email.writer_env.claude]
+# Set CLAUDE_CONFIG_DIR only if you use a separate account.
+
+# [email.writer_commands]   # override a built-in writer; the instructions + data arrive on stdin
+# claude = ["claude", "-p", "--model", "haiku", "--strict-mcp-config", "Follow the instructions on stdin."]
+# codex = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-m", "<a small model>", "-"]
+# opencode = ["opencode", "run", "-m", "<provider/model>", "Follow the instructions on stdin."]
+
+# ---------------------------------------------------------------- remote MCP server (Tailscale Funnel)
+# `hivemind schedule install --remote` keeps `serve --http --path-token` running on 127.0.0.1:8765.
+# read_only = true  -> read tools only (default).
+# read_only = false -> adds scoped write tools (memory_write, handoff_create, handoff_claim, handoff_update);
+#                      never exposes memory_update (edit/archive), memory_sync, or delete/forget tools over remote.
+[remote]
+read_only = true
+
+# ---------------------------------------------------------------- read-only sources
+# Indexed for search, never written. Repo handoff files stay the source of truth.
+# [[sources]]
+# name = "agentscope-handoffs"
+# path = "~/code/agentscope/docs/coordination/handoffs"
+# project = "agentscope"
+# glob = "**/*.md"

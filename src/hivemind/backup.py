@@ -1,0 +1,256 @@
+"""Backups: nothing is ever pruned from memory, so backups only guard against losing the laptop or the disk.
+
+Each target gets  <root>/Hivemind Backups/<host>/
+    mirror/                      exact Markdown copy (browsable in OneDrive / Google Drive)
+    snapshots/daily/hivemind-YYYY-MM-DD.zip    kept `keep_daily` days
+    snapshots/monthly/hivemind-YYYY-MM.zip     first backup of each month, kept forever by default
+    LAST_BACKUP.json
+The live SQLite index never sits in a sync folder (sync clients corrupt open databases); a consistent copy
+made with SQLite's online-backup API goes inside each zip instead.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import tempfile
+import zipfile
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from .errors import HivemindError
+from .util import now_iso
+
+EXCLUDE_DIRS = {"index", "models", "secrets", ".trash", "__pycache__"}
+EXCLUDE_FILES = re.compile(r"^(\.tmp-.*|.*\.lock|\.DS_Store)$")
+SNAP_RE = re.compile(r"^hivemind-(\d{4}-\d{2}-\d{2})\.zip$")
+
+
+def host_name() -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", platform.node().split(".")[0] or "laptop")[:40]
+
+
+def detect_cloud_roots(home_dir: Path | None = None, env: dict | None = None) -> dict[str, list[Path]]:
+    """Folders that OneDrive / Google Drive for desktop keep in sync on this machine."""
+    h = Path(home_dir or Path.home())
+    env = os.environ if env is None else env
+    found: dict[str, list[Path]] = {"onedrive": [], "google-drive": []}
+    od = [Path(env[k]) for k in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial") if env.get(k)]
+    od += sorted(h.glob("Library/CloudStorage/OneDrive*"))  # macOS File Provider
+    od += sorted(p for p in h.glob("OneDrive*") if p.is_dir())  # Windows %USERPROFILE%\OneDrive[ - Org], Linux clients
+    gd: list[Path] = []
+    for p in sorted(h.glob("Library/CloudStorage/GoogleDrive-*")):  # macOS Drive for desktop
+        gd.append(p / "My Drive" if (p / "My Drive").is_dir() else p)
+    gd += [p for p in (h / "Google Drive" / "My Drive", h / "My Drive", h / "Google Drive") if p.is_dir()]
+    if os.name == "nt":  # Drive for desktop mounts a virtual drive, G: by default
+        gd += [Path(f"{L}:/My Drive") for L in "GHIJKLMNOPQRSTUVWXYZ" if Path(f"{L}:/My Drive").is_dir()]
+    for key, paths in (("onedrive", od), ("google-drive", gd)):
+        seen = set()
+        for p in paths:
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if rp.is_dir() and rp not in seen:
+                seen.add(rp)
+                found[key].append(p)
+        if key == "google-drive":  # prefer ".../My Drive" over its parent when both were found
+            found[key] = [p for p in found[key] if not any(q != p and q.parent == p for q in found[key])]
+    return found
+
+
+def resolve_targets(cfg, home_dir: Path | None = None, env: dict | None = None) -> list[dict]:
+    b = cfg.backup
+    out: list[dict] = []
+    for t in b.get("targets", ["auto"]):
+        if t == "auto":
+            for kind, paths in detect_cloud_roots(home_dir, env).items():
+                out += [{"kind": kind, "root": p} for p in paths[:1]]  # first account of each service
+        elif t in ("onedrive", "google-drive"):
+            out += [{"kind": t, "root": p} for p in detect_cloud_roots(home_dir, env)[t][:1]]
+        else:
+            out.append({"kind": "folder", "root": Path(t).expanduser()})
+    if b.get("local_dir"):
+        out.append({"kind": "local", "root": Path(b["local_dir"]).expanduser(), "local": True})
+    uniq, seen = [], set()
+    for t in out:
+        k = str(t["root"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(t)
+    return uniq
+
+
+def _files(home: Path):
+    for dirpath, dirnames, filenames in os.walk(home):
+        rel_dir = Path(dirpath).relative_to(home)
+        dirnames[:] = [d for d in dirnames if not (rel_dir == Path(".") and d in EXCLUDE_DIRS)
+                       and d not in ("__pycache__",)]
+        for f in filenames:
+            if not EXCLUDE_FILES.match(f):
+                yield rel_dir / f
+
+
+def _mirror(home: Path, dest: Path) -> dict:
+    dest.mkdir(parents=True, exist_ok=True)
+    want = set()
+    copied = 0
+    for rel in _files(home):
+        src, dst = home / rel, dest / rel
+        want.add(rel)
+        try:
+            st = src.stat()
+        except FileNotFoundError:
+            continue
+        if dst.exists():
+            ds = dst.stat()
+            if ds.st_size == st.st_size and int(ds.st_mtime) == int(st.st_mtime):
+                continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".tmp-{dst.name}")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        copied += 1
+    removed = 0
+    for dirpath, _dirs, filenames in os.walk(dest, topdown=False):
+        for f in filenames:
+            rel = Path(dirpath).relative_to(dest) / f
+            if rel not in want:
+                (dest / rel).unlink()
+                removed += 1
+        if Path(dirpath) != dest and not any(Path(dirpath).iterdir()):
+            Path(dirpath).rmdir()
+    return {"files": len(want), "copied": copied, "removed": removed}
+
+
+def _sqlite_copy(db_path: Path, out: Path) -> bool:
+    if not db_path.exists():
+        return False
+    src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    dst = sqlite3.connect(str(out))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return True
+
+
+def make_snapshot(cfg, out_zip: Path) -> dict:
+    """Zip of every Markdown/log/config file + a consistent copy of the index. Written atomically."""
+    home = cfg.home
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out_zip.parent, prefix=".tmp-", suffix=".zip")
+    os.close(fd)
+    n = 0
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for rel in _files(home):
+                try:
+                    z.write(home / rel, rel.as_posix())
+                    n += 1
+                except FileNotFoundError:
+                    continue
+            with tempfile.TemporaryDirectory() as td:
+                db_copy = Path(td) / "hivemind.db"
+                if _sqlite_copy(cfg.db_path, db_copy):
+                    z.write(db_copy, "index/hivemind.db")
+            z.writestr("SNAPSHOT.json", json.dumps({"created": now_iso(), "host": host_name(), "files": n}))
+        with zipfile.ZipFile(tmp) as z:
+            bad = z.testzip()
+        if bad:
+            raise HivemindError(f"Snapshot verification failed at {bad}")
+        os.replace(tmp, out_zip)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return {"zip": str(out_zip), "files": n, "bytes": out_zip.stat().st_size}
+
+
+def _prune(daily_dir: Path, today: date, keep_daily: int) -> list[str]:
+    if keep_daily <= 0 or not daily_dir.exists():
+        return []
+    cutoff = today - timedelta(days=keep_daily)
+    gone = []
+    for p in daily_dir.iterdir():
+        m = SNAP_RE.match(p.name)
+        if m and date.fromisoformat(m.group(1)) < cutoff:
+            p.unlink()
+            gone.append(p.name)
+    return sorted(gone)
+
+
+def run_backup(cfg, *, today: date | None = None, targets: list[dict] | None = None,
+               home_dir: Path | None = None, env: dict | None = None) -> dict:
+    today = today or datetime.now().date()
+    b = cfg.backup
+    targets = targets if targets is not None else resolve_targets(cfg, home_dir, env)
+    if not targets:
+        raise HivemindError("No backup target: no OneDrive / Google Drive folder found and no [backup] local_dir.")
+    keep_daily, keep_monthly = int(b.get("keep_daily", 30)), int(b.get("keep_monthly", 0))
+    results, built = [], None
+    for t in targets:
+        base = Path(t["root"]) / b.get("folder_name", "Hivemind Backups") / host_name()
+        res = {"kind": t["kind"], "path": str(base), "ok": False}
+        try:
+            if not t.get("local") or b.get("local_mirror", False):
+                res["mirror"] = _mirror(cfg.home, base / "mirror")
+            daily = base / "snapshots" / "daily" / f"hivemind-{today.isoformat()}.zip"
+            if built is None:
+                built = make_snapshot(cfg, daily)
+            else:  # build once, copy to the other targets
+                daily.parent.mkdir(parents=True, exist_ok=True)
+                tmp = daily.with_name(f".tmp-{daily.name}")
+                shutil.copy2(built["zip"], tmp)
+                os.replace(tmp, daily)
+            res["snapshot"] = str(daily)
+            monthly = base / "snapshots" / "monthly" / f"hivemind-{today:%Y-%m}.zip"
+            if not monthly.exists():
+                monthly.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(daily, monthly)
+                res["monthly"] = str(monthly)
+            res["pruned"] = _prune(daily.parent, today, keep_daily)
+            if keep_monthly > 0:
+                months = sorted(monthly.parent.glob("hivemind-*.zip"))
+                for p in months[:-keep_monthly]:
+                    p.unlink()
+            (base / "LAST_BACKUP.json").write_text(json.dumps(
+                {"finished": now_iso(), "date": today.isoformat(), "files": built["files"],
+                 "snapshot": daily.name}, indent=2), encoding="utf-8")
+            res["ok"] = True
+        except Exception as e:  # noqa: BLE001 - one bad target must not stop the others
+            res["error"] = f"{type(e).__name__}: {e}"
+        results.append(res)
+    return {"date": today.isoformat(), "ok": all(r["ok"] for r in results), "targets": results,
+            "files": built["files"] if built else 0}
+
+
+def restore(cfg, source: Path, *, force: bool = False) -> dict:
+    """Restore from a snapshot zip or a mirror folder into cfg.home (current data is moved aside, never deleted)."""
+    source = Path(source).expanduser()
+    home = cfg.home
+    has_data = any((home / "memory").rglob("*.md")) if (home / "memory").exists() else False
+    if has_data and not force:
+        raise HivemindError(f"{home} already holds memories. Re-run with --force (it is moved aside, not deleted).")
+    moved = None
+    if home.exists() and any(home.iterdir()):
+        moved = home.with_name(f"{home.name}.before-restore-{datetime.now():%Y%m%d-%H%M%S}")
+        shutil.move(str(home), str(moved))
+    home.mkdir(parents=True, exist_ok=True)
+    if source.is_file() and source.suffix == ".zip":
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if name.startswith("/") or ".." in Path(name).parts:
+                    raise HivemindError(f"Unsafe path in snapshot: {name}")
+            z.extractall(home)
+    elif source.is_dir():
+        shutil.copytree(source, home, dirs_exist_ok=True)
+    else:
+        raise HivemindError(f"{source} is neither a snapshot .zip nor a mirror folder.")
+    if moved and (moved / "secrets").exists() and not (home / "secrets").exists():
+        shutil.copytree(moved / "secrets", home / "secrets")
+    return {"restored_to": str(home), "from": str(source), "previous_data": str(moved) if moved else None}
