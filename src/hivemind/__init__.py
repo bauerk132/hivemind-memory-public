@@ -1,6 +1,6 @@
 """Hivemind: local-first shared memory + handoffs for multi-agent setups."""
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 from .errors import ConflictError, HivemindError, NotFound, PermissionDenied  # noqa: F401
 

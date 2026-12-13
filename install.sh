@@ -21,12 +21,13 @@ done
 
 PY=""
 for c in python3.13 python3.12 python3.11 python3; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+  if command -v "$c" >/dev/null 2>&1 &&
+      "$c" -c 'import ensurepip, sys, venv; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
     PY="$(command -v "$c")"; break
   fi
 done
 if [ -z "$PY" ]; then
-  echo "Python 3.11+ is required. macOS: install from python.org or 'brew install python@3.12'."; exit 1
+  echo "Python 3.11+ with venv and ensurepip is required. On Debian or Ubuntu install python3-venv. On macOS use python.org or Homebrew."; exit 1
 fi
 
 echo "→ Installing Hivemind app in $APP (data stays in $DATA)"
@@ -54,7 +55,7 @@ if [ "$SCHEDULE" = 1 ]; then
   "$HM" schedule install --time "$TIME" $REMOTE >/dev/null || echo "  (scheduler warning: run '$HM schedule show')"
 fi
 
-echo "→ Backup targets:"; "$HM" backup --list | sed 's/^/   /'
+echo "→ Candidate backup targets (nightly backup is disabled in fresh configurations):"; "$HM" backup --list | sed 's/^/   /'
 "$HM" doctor || true
 cat <<NEXT
 
@@ -63,9 +64,9 @@ Hivemind is installed.
   Data:     $DATA
   Configs:  $APP/clients   (merge the OpenCode / Codex / Antigravity / Claude Desktop files; see README)
 
-Remaining one-time steps:
-  1. Notion export:   $HM secrets set notion-token     (paste the integration secret; stored in Keychain)
-  2. Recap email:     $HM secrets set gmail-app-password   (Google app password; then: $HM recap --send)
+Optional setup: configure ~/.hivemind/hivemind.toml (backup and email are disabled in fresh configurations).
+  1. Notion export:   $HM secrets set notion-token     (set [notion] handoff_log in config first)
+  2. Recap email:     $HM secrets set gmail-app-password   (enable [email] and set from in config first)
   3. Try it now:      $HM nightly --dry-run
   4. ChatGPT web:     $HM remote setup                 (then follow the printed steps)
 NEXT

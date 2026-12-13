@@ -26,13 +26,22 @@ def _meta(row) -> dict:
         return {}
 
 
+def revision_events(meta: dict) -> list[dict]:
+    """Ignore unrelated user metadata in older Markdown files."""
+    entries = meta.get("hivemind_revisions")
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, dict) and isinstance(e.get("version"), int)
+            and all(isinstance(e.get(k), str) for k in ("at", "by", "action"))]
+
+
 def _body(row) -> str:
     p = Path(row["path"]) if row and row["path"] else None
     return read_doc(p).body if p and p.exists() else ""
 
 
 def _empty() -> dict:
-    return {"new": {}, "superseded": [], "conflicts": [], "flagged": [], "summary_diffs": [],
+    return {"new": {}, "revisions": [], "superseded": [], "conflicts": [], "flagged": [], "summary_diffs": [],
             "handoffs_opened": [], "handoffs_completed": [], "handoffs_blocked": []}
 
 
@@ -40,8 +49,7 @@ def day_changes(hm, d: date, project: str | None = None) -> dict[str, dict]:
     """{project: {new{type:[items]}, superseded, conflicts, flagged, summary_diffs, handoffs_*}}.
     Items carry `agent` (Notion label) so callers can filter per Assistant / Account."""
     lo, hi = day_bounds(hm.cfg, d)
-    rows = hm.index.docs("kind IN ('memory', 'handoff') AND updated >= ? AND updated < ?", (lo, hi),
-                         order="updated ASC")
+    rows = hm.index.docs("kind IN ('memory', 'handoff')", order="created ASC")
     want = norm_project(project) if project else None
     out: dict[str, dict] = {}
 
@@ -52,18 +60,30 @@ def day_changes(hm, d: date, project: str | None = None) -> dict[str, dict]:
     for r in rows:
         if want and r["project"] != want:
             continue
-        m, b = _meta(r), out.setdefault(r["project"], _empty())
-        label = hm.cfg.agent_label(r["agent"])
-        item = {"id": r["id"], "title": r["title"], "agent": label, "type": r["type"]}
+        m = _meta(r)
         created_today = lo <= (r["created"] or "") < hi
+        updated_today = lo <= (r["updated"] or "") < hi
+        transitions = [h for h in (m.get("history") or []) if lo <= (h.get("at") or "") < hi]
+        revisions = [e for e in revision_events(m) if lo <= e["at"] < hi]
+        successor = hm.index.doc(m["superseded_by"]) if m.get("superseded_by") else None
+        superseded_today = bool(successor and lo <= (successor["created"] or "") < hi)
+        if not (created_today or updated_today or transitions or revisions or superseded_today):
+            continue
+        b = out.setdefault(r["project"], _empty())
+        label = hm.cfg.agent_label(r["agent"])
+        item = {"id": r["id"], "title": r["title"], "agent": label, "type": r["type"],
+                "current_title": r["created"] != r["updated"]}
         if r["kind"] == "memory":
+            for revision in revisions:
+                b["revisions"].append({**item, "agent": hm.cfg.agent_label(revision["by"]),
+                                       "version": revision["version"], "action": revision["action"]})
             if created_today:
                 b["new"].setdefault(r["type"], []).append(item)
-                if m.get("flags"):
+                if updated_today and m.get("flags"):
                     b["flagged"].append({**item, "flags": m["flags"]})
-                for rel in m.get("related") or []:
+                for rel in (m.get("related") or []) if updated_today else []:
                     b["conflicts"].append({**item, "other_id": rel, "other_title": title_of(rel)})
-                if r["type"] == "summary":
+                if r["type"] == "summary" and updated_today:
                     old_id = (m.get("supersedes") or [None])[0]
                     old = hm.index.docs("id = ?", (old_id,), limit=1) if old_id else []
                     old_text = _body(old[0]) if old else ""
@@ -71,16 +91,19 @@ def day_changes(hm, d: date, project: str | None = None) -> dict[str, dict]:
                                                      "previous", "new", lineterm="", n=1))
                     b["summary_diffs"].append({**item, "previous_id": old_id, "diff": "\n".join(diff[:80]),
                                                "truncated": len(diff) > 80})
-            if r["status"] == "superseded" and m.get("superseded_by"):
-                b["superseded"].append({**item, "by_id": m["superseded_by"], "by_title": title_of(m["superseded_by"])})
+            if superseded_today and r["status"] == "superseded":
+                b["superseded"].append({**item, "agent": hm.cfg.agent_label(successor["agent"]),
+                                        "by_id": m["superseded_by"], "by_title": title_of(m["superseded_by"])})
         else:
             item["to"] = hm.cfg.agent_label(r["to_agent"]) if r["to_agent"] not in (None, "any") else "Unassigned"
             if created_today:
                 b["handoffs_opened"].append(item)
-            if r["status"] == "completed":
-                b["handoffs_completed"].append(item)
-            elif r["status"] == "input-required":
-                b["handoffs_blocked"].append(item)
+            for transition in transitions:
+                event_item = {**item, "agent": hm.cfg.agent_label(transition.get("by") or r["agent"])}
+                if transition.get("status") == "completed":
+                    b["handoffs_completed"].append(event_item)
+                elif transition.get("status") == "input-required":
+                    b["handoffs_blocked"].append(event_item)
     return out
 
 
@@ -106,10 +129,12 @@ def render(ch: dict, heading: str | None = None, level: int = 3) -> str:
     lines = [f"{h} {heading}"] if heading else []
     for t in LISTED_TYPES:
         for i in ch.get("new", {}).get(t, []):
-            lines.append(f"- New {t}: {truncate(i['title'], 160)} ({i['agent']}, {i['id']})")
+            lines.append(f"- New {t}: {truncate(i['title'], 160)} ({i['agent']}, {i['id']})" + (" [current title]" if i.get("current_title") else ""))
     counted = {t: len(v) for t, v in ch.get("new", {}).items() if t not in LISTED_TYPES + ("summary",)}
     if counted:
         lines.append("- Also logged: " + ", ".join(f"{n} {t}{'s' if n > 1 else ''}" for t, n in sorted(counted.items())))
+    for i in ch.get("revisions", []):
+        lines.append(f"- {i['agent']} {i['action']} {i['id']} (v{i['version']}, current title “{truncate(i['title'], 120)}”)")
     for i in ch.get("superseded", []):
         lines.append(f"- Replaced: \"{truncate(i['title'], 90)}\" → \"{truncate(i['by_title'], 90)}\"")
     for i in ch.get("conflicts", []):

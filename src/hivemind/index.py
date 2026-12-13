@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +58,15 @@ DOC_COLUMNS = (
 )
 
 
+def _locked(method):
+    """Serialize shared-connection reads with outer write transactions."""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class Index:
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,20 +91,22 @@ class Index:
             self._depth += 1
             try:
                 yield
-            except BaseException:
-                self._depth -= 1
-                if outer:
-                    self.db.execute("ROLLBACK")
-                raise
-            else:
-                self._depth -= 1
                 if outer:
                     self.db.execute("COMMIT")
+            except BaseException:
+                if outer:
+                    self._vec_cache = None
+                    if self.db.in_transaction:
+                        self.db.execute("ROLLBACK")
+                raise
+            finally:
+                self._depth -= 1
 
     def _bump(self) -> None:
         self.db.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'generation'")
 
     # ---- meta -----------------------------------------------------------
+    @_locked
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
@@ -106,6 +118,7 @@ class Index:
                 (key, str(value)),
             )
 
+    @_locked
     def generation(self) -> int:
         return int(self.get_meta("generation", "0") or 0)
 
@@ -157,18 +170,22 @@ class Index:
             self._delete_unlocked(doc_id)
             self._bump()
 
+    @_locked
     def doc(self, doc_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM docs WHERE id = ?", (doc_id,)).fetchone()
 
+    @_locked
     def docs(self, where: str = "1=1", params: tuple = (), order: str = "updated DESC", limit: int | None = None):
         sql = f"SELECT * FROM docs WHERE {where} ORDER BY {order}"
         if limit:
             sql += f" LIMIT {int(limit)}"
         return self.db.execute(sql, params).fetchall()
 
+    @_locked
     def path_map(self) -> dict[str, sqlite3.Row]:
         return {r["path"]: r for r in self.db.execute("SELECT id, path, mtime, content_hash FROM docs")}
 
+    @_locked
     def find_active(self, column: str, value: str, project: str | None = None,
                     kind: str | None = None) -> sqlite3.Row | None:
         assert column in {"dedupe_hash", "source_key"}
@@ -181,18 +198,21 @@ class Index:
             params.append(kind)
         return self.db.execute(sql + " ORDER BY updated DESC LIMIT 1", params).fetchone()
 
+    @_locked
     def chunk_texts(self, chunk_ids: list[int]) -> dict[int, str]:
         if not chunk_ids:
             return {}
         marks = ",".join("?" for _ in chunk_ids)
         return {r["id"]: r["text"] for r in self.db.execute(f"SELECT id, text FROM chunks WHERE id IN ({marks})", chunk_ids)}
 
+    @_locked
     def counts(self) -> dict:
         rows = self.db.execute("SELECT kind, type, status, COUNT(*) n FROM docs GROUP BY kind, type, status").fetchall()
         chunks = self.db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         return {"docs": [dict(r) for r in rows], "chunks": chunks}
 
     # ---- retrieval primitives ---------------------------------------
+    @_locked
     def fts(self, match: str, where: str, params: tuple, limit: int = 50) -> list[tuple[int, str, float]]:
         sql = (
             "SELECT c.id AS cid, c.doc_id AS did, bm25(chunks_fts, 2.0, 1.0, 1.5) AS score "
@@ -205,9 +225,11 @@ class Index:
             return []
         return [(r["cid"], r["did"], r["score"]) for r in rows]
 
+    @_locked
     def allowed_doc_ids(self, where: str, params: tuple) -> set[str]:
         return {r[0] for r in self.db.execute(f"SELECT d.id FROM docs d WHERE {where}", params)}
 
+    @_locked
     def vectors(self):
         """(chunk_ids, doc_ids, matrix) for all chunks, cached until any process writes."""
         gen = self.generation()

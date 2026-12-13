@@ -1,3 +1,4 @@
+from conftest import NOTION_DATA_SOURCE_ID
 import json
 import os
 import time
@@ -74,7 +75,7 @@ def test_digest_rows_match_notion_log_schema(hm):
     h = hm.create_handoff(title="Codex: wire MCP config", project=P, to_agent="codex", from_agent="claude-primary",
                           stopped_at="config.toml drafted", next_step="Run hivemind doctor")
     d = hm.digest()
-    assert d["notion_data_source"] == "collection://<your-data-source-id>"
+    assert d["notion_data_source"] == f"collection://{NOTION_DATA_SOURCE_ID}"
     row = d["rows"][0]["properties"]
     assert set(row) == {"Entry", "date:Date:start", "date:Date:is_datetime", "Assistant / Account", "Project",
                         "What was done", "Stopped at", "Next step", "Next owner", "Work status"}

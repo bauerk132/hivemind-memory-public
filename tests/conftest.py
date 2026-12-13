@@ -9,6 +9,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from hivemind.config import load_config  # noqa: E402
 from hivemind.core import Hivemind  # noqa: E402
 
+NOTION_DATA_SOURCE_ID = "00000000-0000-4000-8000-000000000001"
+
 CONFIG = """
 timezone = "America/New_York"
 [retrieval]
@@ -23,14 +25,16 @@ notion_project = "Other"
 [projects.job-search]
 notion_project = "Job search"
 [notion]
-handoff_log = "collection://<your-data-source-id>"
+handoff_log = "collection://{notion_id}"
+[backup]
+enabled = true
 """
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     for k in ("HIVEMIND_AGENT", "HIVEMIND_READ_ONLY", "HIVEMIND_LLM", "HIVEMIND_EMBEDDER", "HIVEMIND_TOKEN",
-              "HIVEMIND_REMOTE_TOKEN",
+              "HIVEMIND_REMOTE_TOKEN", "HIVEMIND_STRICT_EMBEDDER",
               "ANTHROPIC_API_KEY", "HIVEMIND_NOTION_TOKEN", "HIVEMIND_GMAIL_APP_PASSWORD", "CLAUDE_CODE_OAUTH_TOKEN",
               "HIVEMIND_HOOKS"):
         monkeypatch.delenv(k, raising=False)
@@ -61,7 +65,7 @@ def home(tmp_path, monkeypatch):
     h.mkdir()
     repo = tmp_path / "code" / "agentscope"
     repo.mkdir(parents=True)
-    (h / "hivemind.toml").write_text(CONFIG.format(repo=repo.as_posix()), encoding="utf-8")
+    (h / "hivemind.toml").write_text(CONFIG.format(repo=repo.as_posix(), notion_id=NOTION_DATA_SOURCE_ID), encoding="utf-8")
     monkeypatch.setenv("HIVEMIND_HOME", str(h))
     return h
 

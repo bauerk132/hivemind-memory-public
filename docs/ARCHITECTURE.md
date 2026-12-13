@@ -121,10 +121,18 @@ with `supersedes=[id]`.
     `key=value` credentials.
   - It's defense in depth only, so the protocol still forbids storing secrets.
 - **Deletion:** `forget` moves the file to `.trash/`, removes index rows and logs a tombstone (hash, not
-  content). Hand-deleted files are dropped on the next sync, and `reindex --verify` proves the index
-  equals a clean rebuild.
-- **Crash consistency:** each file write is atomic, but file + index is not a single transaction. Sync
-  repairs any divergence, and `verify` detects it.
+  content). The next sync drops hand-deleted files. Verification checks disk hashes, document fields,
+  ordered chunk text, full-text coverage and contents, and vector dimensions. It does not recompute
+  every embedding or compare model output for equality.
+- **Crash recovery** uses SQLite's writer lock and an undo journal in `index/.write-journal/`.
+  Before a managed mutation, the journal records original file bytes and the intended replacement hash
+  or deletion. The index transaction commits the journal ID in `last_committed_write`. On restart,
+  recovery removes completed journals and rolls back uncommitted file changes. Recovery stops on an
+  intervening edit so an operator can reconcile it. Keep the database and journal together through
+  recovery. The audit log is best-effort after commit.
+- **Restore** stages the Markdown and configuration beside the destination, rebuilds the index offline
+  and verifies IDs and paths before swapping directories. Stop all clients and scheduled jobs before
+  restoring. Open clients can retain handles to the previous database after the swap.
 
 ## 7. What's verified vs. not
 
