@@ -29,7 +29,7 @@ DEFAULT_NIGHTLY = {
     "maintainer_commands": {},  # e.g. opencode = ["/full/path/opencode", "run", "--agent", "hivemind-maintainer", "Go."] (prompt on stdin)
 }
 DEFAULT_BACKUP = {
-    "enabled": True,
+    "enabled": False,
     "targets": ["auto"],        # auto = OneDrive + Google Drive folders found on this machine; or explicit paths
     "local_dir": "~/HivemindBackups",  # snapshots on this laptop (outside the live data folder)
     "folder_name": "Hivemind Backups",
@@ -38,7 +38,7 @@ DEFAULT_BACKUP = {
     "local_mirror": False,
 }
 DEFAULT_EMAIL = {  # nightly recap email, sent by the laptop through Gmail (no Notion AI credits)
-    "enabled": True,
+    "enabled": False,
     "from": "",                 # Gmail address that sends (and, by default, receives) the recap
     "to": "",                   # blank = same as from
     "smtp_host": "smtp.gmail.com",

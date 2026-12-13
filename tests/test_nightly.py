@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from hivemind import backup, changes, notion_push, schedule, secrets
+from conftest import NOTION_DATA_SOURCE_ID
 from hivemind.config import load_config
 from hivemind.core import Hivemind
 from hivemind.nightly import report_date, run_nightly
@@ -66,7 +67,7 @@ class FakeNotion:
                    and p["properties"].get("Date", {}).get("date", {}).get("start") == day]
             return ok({"results": res, "has_more": False})
         if method == "POST" and path == "/pages":
-            assert data["parent"] == {"type": "data_source_id", "data_source_id": "0eb22471-8ab8-4355-a1db-ecb5f25b01b1"}
+            assert data["parent"] == {"type": "data_source_id", "data_source_id": NOTION_DATA_SOURCE_ID}
             for v in data["properties"].values():
                 for t in v.get("rich_text", []) + v.get("title", []):
                     assert len(t["text"]["content"]) <= 2000

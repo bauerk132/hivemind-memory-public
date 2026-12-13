@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 from .config import MEMORY_TYPES
-from .errors import HivemindError, PermissionDenied
-from .store import Doc, read_doc, write_doc
+from .errors import ConflictError, HivemindError, PermissionDenied
+from .journal import intend, write_transaction
+from .store import Doc, parse_markdown, read_doc, render_markdown, write_doc
 from .util import new_id, norm_project, now_iso, truncate
 
 SCRIBE_SYS = "You compress agent session episodes into terse, factual bullets. Keep ids, commits, file paths, test counts."
@@ -37,7 +39,25 @@ def consolidate(hm, project: str, agent: str | None = None, max_docs: int = 60) 
     rows = hm.index.docs("kind='memory' AND status='active' AND project=?", (project,), limit=max_docs)
     if not rows:
         raise HivemindError(f"No active memories for project '{project}'.")
-    bodies = {r["id"]: read_doc(Path(r["path"])).body for r in rows}
+    # Summaries are all displaced by the new summary, even when the normal
+    # document limit excludes them. They must therefore be reviewed too.
+    summary_rows = hm.index.docs(
+        "kind='memory' AND type='summary' AND status='active' AND project=?", (project,))
+    seen = {r["id"] for r in rows}
+    rows = list(rows) + [r for r in summary_rows if r["id"] not in seen]
+    snapshots = {}
+    bodies = {}
+    for r in rows:
+        path = Path(r["path"])
+        raw = path.read_bytes()
+        raw_hash = hashlib.sha256(raw).hexdigest()
+        meta, body = parse_markdown(raw.decode("utf-8", errors="replace"))
+        source = Doc(meta, body, path)
+        if source.id != r["id"] or raw_hash != r["content_hash"]:
+            raise ConflictError("A source changed while preparing the proposal; sync and retry.")
+        bodies[r["id"]] = source.body
+        snapshots[r["id"]] = {"version": source.version, "hash": raw_hash}
+    summary_ids = sorted(r["id"] for r in summary_rows)
     corpus = "\n\n".join(f"### {r['id']} [{r['type']}] {r['title']} ({r['agent']}, {r['updated'][:10]})\n"
                          f"{truncate(bodies[r['id']], 1200)}" for r in rows)
     episodes = [r for r in rows if r["type"] == "episode"]
@@ -70,6 +90,8 @@ def consolidate(hm, project: str, agent: str | None = None, max_docs: int = 60) 
     meta = {
         "id": pid, "kind": "proposal", "project": project, "status": "pending", "requested_by": agent,
         "verdict": review.get("verdict", "reject"), "rounds": rounds, "created": now_iso(),
+        "reviewed_inputs": snapshots, "reviewed_summaries": summary_ids,
+        "reviewed_plan_hash": _plan_hash(plan),
         "models": {"scribe": hm.cfg.roles["scribe"], "planner": hm.cfg.roles["planner"], "advisor": hm.cfg.roles["advisor"]},
     }
     body = (f"## Plan (planner)\n\n```json\n{json.dumps(plan, indent=2)}\n```\n\n"
@@ -81,42 +103,122 @@ def consolidate(hm, project: str, agent: str | None = None, max_docs: int = 60) 
             "summary_preview": truncate(plan.get("summary_markdown", ""), 600)}
 
 
+
+def _plan_hash(plan: dict) -> str:
+    encoded = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_plan(plan, meta):
+    snapshots = meta.get("reviewed_inputs")
+    summaries = meta.get("reviewed_summaries")
+    if not isinstance(plan, dict) or not isinstance(snapshots, dict) or not isinstance(summaries, list):
+        raise ConflictError("Proposal has malformed reviewed inputs; create a new proposal.")
+    if not all(isinstance(key, str) and isinstance(value, dict)
+               and isinstance(value.get("version"), int) and isinstance(value.get("hash"), str)
+               for key, value in snapshots.items()):
+        raise ConflictError("Proposal has malformed reviewed revisions; create a new proposal.")
+    if not all(isinstance(item, str) for item in summaries) or len(set(summaries)) != len(summaries):
+        raise ConflictError("Proposal has malformed reviewed summaries; create a new proposal.")
+    if not isinstance(plan.get("summary_markdown"), str):
+        raise ConflictError("Proposal has an invalid summary; create a new proposal.")
+    targets = plan.get("supersede", [])
+    if not isinstance(targets, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] in snapshots
+        and isinstance(item.get("reason", ""), str) for item in targets
+    ) or len({item["id"] for item in targets}) != len(targets):
+        raise ConflictError("Proposal has invalid or unreviewed retirement targets.")
+    new_memories = plan.get("new_memories", [])
+    if not isinstance(new_memories, list) or not all(
+        isinstance(item, dict) and item.get("type") in MEMORY_TYPES and item.get("type") != "summary"
+        and isinstance(item.get("title"), str) and bool(item["title"].strip())
+        and isinstance(item.get("body", ""), str)
+        and (item.get("tags") is None or isinstance(item["tags"], list)) for item in new_memories
+    ):
+        raise ConflictError("Proposal has invalid new memories.")
+    if meta.get("reviewed_plan_hash") != _plan_hash(plan):
+        raise ConflictError("Proposal plan changed since review; create a new proposal.")
+
+
+def _validate_input(hm, source_id, expected, project):
+    row = hm.index.doc(source_id)
+    if not row or row["kind"] != "memory" or row["project"] != project or row["status"] != "active":
+        raise ConflictError(f"Reviewed input {source_id} changed; create a new proposal.")
+    path = Path(row["path"])
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ConflictError(f"Reviewed input {source_id} is unavailable; create a new proposal.") from exc
+    meta, body = parse_markdown(raw.decode("utf-8", errors="replace"))
+    source = Doc(meta, body, path)
+    if (hashlib.sha256(raw).hexdigest() != expected["hash"] or source.id != source_id
+            or source.version != expected["version"] or source.meta.get("project") != project
+            or source.meta.get("status") != "active" or source.meta.get("kind") != "memory"):
+        raise ConflictError(f"Reviewed input {source_id} changed; create a new proposal.")
+
+
 def apply_proposal(hm, proposal_id: str, agent: str | None = None, force: bool = False) -> dict:
     """Human-gated: only the operator or the project's maintainer applies; never exposed as an MCP tool."""
     agent = hm._writer(agent)
     matches = list(hm.cfg.proposals_dir.glob(f"{proposal_id}-*.md"))
-    if not matches:
-        raise HivemindError(f"No proposal {proposal_id}")
-    doc = read_doc(matches[0])
+    if len(matches) != 1 or not matches[0].name.startswith(proposal_id + "-"):
+        raise HivemindError(f"Expected one proposal with ID {proposal_id}")
+    # Lock before validation and keep one undo journal for the entire application.
+    # The journal dynamically enlists newly created records as they are written.
+    with write_transaction(hm, [matches[0]]):
+        return _apply_locked(hm, matches[0], proposal_id, agent, force)
+
+
+def _apply_locked(hm, path, proposal_id, agent, force):
+    doc = read_doc(path)
+    if doc.id != proposal_id or doc.meta.get("kind") != "proposal":
+        raise ConflictError("Proposal file does not match the requested ID.")
     if doc.meta.get("status") != "pending":
         raise HivemindError(f"Proposal {proposal_id} is {doc.meta.get('status')}")
     if doc.meta.get("verdict") != "approve" and not force:
         raise PermissionDenied("The advisor did not approve this proposal. Fix the issues or apply with force after review.")
-    plan = json.loads(doc.body.split("```json\n", 1)[1].split("\n```", 1)[0])
-    project = doc.meta["project"]
+    try:
+        plan = json.loads(doc.body.split("```json\n", 1)[1].split("\n```", 1)[0])
+    except (IndexError, ValueError, TypeError) as exc:
+        raise ConflictError("Malformed proposal plan; create a new proposal.") from exc
+    _validate_plan(plan, doc.meta)
+    project = doc.meta.get("project")
+    if not isinstance(project, str) or not project:
+        raise ConflictError("Proposal has an invalid project; create a new proposal.")
     if agent not in ("owner", hm.cfg.maintainer(project)):
         raise PermissionDenied(f"Only the operator or the {project} maintainer applies consolidation proposals.")
+    snapshots = doc.meta["reviewed_inputs"]
+    for source_id, expected in snapshots.items():
+        _validate_input(hm, source_id, expected, project)
     old_summaries = [r["id"] for r in hm.index.docs(
         "kind='memory' AND type='summary' AND status='active' AND project=?", (project,))]
+    if (sorted(old_summaries) != sorted(doc.meta["reviewed_summaries"])
+            or any(source_id not in snapshots for source_id in old_summaries)):
+        raise ConflictError("Active summaries changed since review; create a new proposal.")
     summary = hm.write_memory(type="summary", title=f"{project} — project summary", body=plan["summary_markdown"],
                               project=project, agent=agent, importance=5, supersedes=old_summaries,
                               model=doc.meta["models"]["planner"], evidence=[f"proposal {proposal_id}"], dedupe=False)
     created = [hm.write_memory(type=m["type"], title=m["title"], body=m.get("body", ""), project=project,
                                tags=m.get("tags"), agent=agent, model=doc.meta["models"]["planner"],
                                evidence=[f"proposal {proposal_id}"])["id"] for m in plan.get("new_memories", [])]
+    # Embedding and model calls can take time; external editors do not hold
+    # SQLite's lock. Recheck every unchanged input immediately before retiring.
+    for source_id, expected in snapshots.items():
+        if source_id not in old_summaries:
+            _validate_input(hm, source_id, expected, project)
     retired = []
-    with hm.index.transaction():
-        for s in plan.get("supersede", []):
-            try:
-                old = hm._read(s["id"])
-            except HivemindError:
-                continue
-            if old.meta.get("status") == "active" and old.meta.get("type") != "summary":
-                old.meta.update(status="superseded", superseded_by=summary["id"], updated=now_iso(),
-                                version=old.version + 1, superseded_reason=truncate(s.get("reason", ""), 200))
-                hm._save_meta_only(old)
-                retired.append(old.id)
+    targets = [item for item in plan.get("supersede", []) if item["id"] not in old_summaries]
+    retire_paths = [Path(hm.index.doc(item["id"])["path"]) for item in targets]
+    with write_transaction(hm, retire_paths):
+        for item in targets:
+            _validate_input(hm, item["id"], snapshots[item["id"]], project)
+            old = hm._read(item["id"])
+            old.meta.update(status="superseded", superseded_by=summary["id"], updated=now_iso(),
+                            version=old.version + 1, superseded_reason=truncate(item.get("reason", ""), 200))
+            hm._save_meta_only(old)
+            retired.append(old.id)
     doc.meta.update(status="applied", applied_by=agent, applied=now_iso())
+    intend(doc.path, render_markdown(doc.meta, doc.body))
     write_doc(doc)
     hm._log("apply", agent, proposal_id, summary=summary["id"], retired=len(retired))
     return {"summary_id": summary["id"], "new_memories": created, "superseded": retired}

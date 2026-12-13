@@ -166,7 +166,7 @@ def cmd_reindex(args) -> None:
     if args.verify:
         res["verify"] = hm.verify_index()
     _out(res, True)
-    if args.verify and not res["verify"]["ok"]:
+    if res["errors"] or (args.verify and not res["verify"]["ok"]):
         sys.exit(1)
 
 
@@ -291,8 +291,9 @@ def cmd_install_rules(args) -> None:
     from .resources import template_text
 
     home = _home(args)
-    (home / "AGENTS.md").parent.mkdir(parents=True, exist_ok=True)
-    (home / "AGENTS.md").write_text(template_text("AGENTS.md"), encoding="utf-8")
+    if not args.dry_run:
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "AGENTS.md").write_text(template_text("AGENTS.md"), encoding="utf-8")
     results = {}
     for target in args.target:
         if target == "claude":
@@ -371,11 +372,22 @@ def cmd_doctor(args) -> None:
                                 else "missing: `hivemind secrets set notion-token` (nightly export is skipped)")
 
     def backups():
-        from .backup import resolve_targets
-        t = resolve_targets(hm_box["hm"].cfg)
-        cloud = [x for x in t if x["kind"] in ("onedrive", "google-drive", "folder")]
-        return bool(cloud), ", ".join(f"{x['kind']}: {x['root']}" for x in t) + (
-            "" if cloud else "  (no cloud folder found: install OneDrive or Google Drive for desktop)")
+        from .backup import host_name, resolve_targets
+        cfg = hm_box["hm"].cfg
+        if not cfg.backup.get("enabled"):
+            return True, "automatic backups off ([backup] enabled = false)"
+        statuses = []
+        all_present = True
+        for target in resolve_targets(cfg):
+            base = target["root"] / cfg.backup["folder_name"] / host_name()
+            marker = base / "LAST_BACKUP.json"
+            info = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+            path = base / "snapshots" / "daily" / info.get("snapshot", "")
+            present = path.is_file()
+            all_present &= present
+            status = f"last snapshot {info.get('date')}" if present else "no recorded daily snapshot found"
+            statuses.append(f"{target['kind']} {base} ({status})")
+        return bool(statuses) and all_present, ", ".join(statuses) or "no backup targets configured"
 
     def email():
         from .config import load_config
@@ -395,6 +407,8 @@ def cmd_doctor(args) -> None:
         from .procs import which
         from .recap import WRITERS
         em = load_config(home).email
+        if not em.get("enabled"):
+            return True, "recap email off"
         name = (em.get("writer") or "none").lower()
         if name in ("none", "off", "template", ""):
             return True, "short version off (code-built email only, zero tokens)"
@@ -494,21 +508,26 @@ def cmd_restore(args) -> None:
     from .config import load_config
 
     res = restore(load_config(_home(args)), Path(args.source), force=args.force)
-    hm = _hm(args, auto_sync=False)
-    res["reindex"] = hm.sync(force=True)
     _out(res, True)
 
 
 def cmd_nightly(args) -> None:
     from datetime import date
 
-    from .nightly import run_nightly
+    from .config import load_config
+    from .nightly import preview_nightly, run_nightly
 
-    hm = _hm(args)
-    res = run_nightly(hm, day=date.fromisoformat(args.date) if args.date else None, skip=set(args.skip or ()),
-                      dry_run=args.dry_run)
+    day = date.fromisoformat(args.date) if args.date else None
+    skip = set(args.skip or ())
+    if args.dry_run:
+        cfg = load_config(_home(args))
+        res = preview_nightly(cfg, day=day, skip=skip)
+    else:
+        hm = _hm(args, auto_sync=False)
+        cfg = hm.cfg
+        res = run_nightly(hm, day=day, skip=skip)
     if not args.date:
-        print(f"hivemind: report date {res['date']} (runs before {hm.cfg.nightly.get('report_after_hour', 20)}:00 "
+        print(f"hivemind: report date {res['date']} (runs before {cfg.nightly.get('report_after_hour', 20)}:00 "
               "report yesterday; use --date YYYY-MM-DD for another day)", file=sys.stderr)
     if args.json:
         _out(res, True)
@@ -789,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("sync", help="ingest inbox + re-scan files").set_defaults(fn=cmd_sync)
     s = sub.add_parser("reindex", help="rebuild the index from Markdown")
     s.add_argument("--full", action="store_true", help="re-embed everything")
-    s.add_argument("--verify", action="store_true", help="prove index == clean rebuild (exit 1 if not)")
+    s.add_argument("--verify", action="store_true", help="check files, metadata, chunks, keyword index and vector sizes")
     s.set_defaults(fn=cmd_reindex)
 
     s = sub.add_parser("search")
@@ -908,7 +927,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--date", help="report date YYYY-MM-DD (default: yesterday before 8 PM, else today)")
     s.add_argument("--skip", action="append", choices=("maintainer", "backup", "notion", "email"))
     s.add_argument("--dry-run", action="store_true",
-                   help="no maintainer, backup, Notion writes or email; print the report")
+                   help="preview local memory and inbox in a temporary store without changing live data or contacting services")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_nightly)
 

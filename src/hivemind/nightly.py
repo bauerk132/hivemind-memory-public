@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import time
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import changes as ch
+from . import recap
 from .backup import host_name, run_backup
 from .errors import HivemindError
-from . import recap
 from .notion_push import ICON, REPORT_TITLE, Exporter, NotionClient, _is_ours
 from .procs import EXTRA_PATH, run_tool, tool_env, which  # noqa: F401 (re-exported)
 from .secrets import get_secret
@@ -135,7 +138,45 @@ def _icon(ok) -> str:
     return "✅" if ok is True else "⚠️" if ok is False else "➖"
 
 
+def preview_nightly(cfg, *, day=None, skip=None, now=None) -> dict:
+    """Simulate local sync against disposable copies, including any pending inbox items."""
+    from .core import Hivemind
+
+    with tempfile.TemporaryDirectory(prefix="hivemind-preview-") as temp:
+        preview = replace(cfg, home=Path(temp), embedder="hash", llm_enabled=False, sources=[])
+        # Daily reports use only owned Markdown, inbox entries and the reporting cursor.
+        for root in (cfg.memory_dir, cfg.handoff_dir):
+            for path in root.rglob("*"):
+                rel = path.relative_to(cfg.home)
+                if (path.suffix not in (".md", ".txt") or not path.is_file() or path.is_symlink()
+                        or any(part.startswith(".") for part in rel.parts)):
+                    continue
+                target = preview.home / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+        state = cfg.home / "log" / "nightly-state.json"
+        if state.is_file():
+            preview.log_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(state, preview.log_path.parent / state.name)
+        hm = Hivemind(preview, auto_sync=False)
+        try:
+            return _run_nightly(hm, day=day, skip=skip, now=now, dry_run=True)
+        finally:
+            hm.index.db.close()
+
+
 def run_nightly(hm, *, day: date | None = None, skip: set | None = None, client: NotionClient | None = None,
+                now: datetime | None = None, dry_run: bool = False, backup_kwargs: dict | None = None,
+                email_kwargs: dict | None = None) -> dict:
+    if dry_run:
+        return preview_nightly(hm.cfg, day=day, skip=skip, now=now)
+    # The delivery cursor and send decisions belong to the same critical section.
+    with _Lock(hm.cfg.home / "log" / "nightly.lock"):
+        return _run_nightly(hm, day=day, skip=skip, client=client, now=now,
+                            backup_kwargs=backup_kwargs, email_kwargs=email_kwargs)
+
+
+def _run_nightly(hm, *, day: date | None = None, skip: set | None = None, client: NotionClient | None = None,
                 now: datetime | None = None, dry_run: bool = False, backup_kwargs: dict | None = None,
                 email_kwargs: dict | None = None) -> dict:
     cfg, skip = hm.cfg, set(skip or ())
@@ -145,7 +186,11 @@ def run_nightly(hm, *, day: date | None = None, skip: set | None = None, client:
     log_dir = cfg.home / "log" / "nightly"
     state_path = cfg.home / "log" / "nightly-state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    markers = [state.get("last_report_date")]
+    local_date = state.get("last_local_report_date") or state.get("last_report_date")
+    token = get_secret("notion-token", cfg.home) if "notion" not in skip and not dry_run and client is None else None
+    markers = [local_date]
+    if "notion" not in skip and (dry_run or token or client is not None):
+        markers.append(state.get("last_report_date"))
     email_on = "email" not in skip and not dry_run and recap.email_ready(cfg)
     if email_on:
         markers.append(state.get("last_email_date") or state.get("last_report_date"))
@@ -166,70 +211,68 @@ def run_nightly(hm, *, day: date | None = None, skip: set | None = None, client:
         steps.append(res)
         return res
 
-    with _Lock(cfg.home / "log" / "nightly.lock"):
-        record("Sync", lambda: (lambda s: {"ok": not s["errors"], "summary":
-                                          f"{s['indexed']} files indexed, {s['ingested']} inbox items"
-                                          + (f", {len(s['errors'])} errors" if s["errors"] else ""), "data": s})(hm.sync()))
-        if "maintainer" not in skip and not dry_run:
-            for project in cfg.projects:
-                if cfg.maintainer(project):
-                    record(f"Summary maintainer · {project}", lambda p=project: run_maintainer(hm, p, days, log_dir))
-        changes = {d.isoformat(): ch.day_changes(hm, d) for d in days}
-        if "backup" not in skip and cfg.backup.get("enabled", True) and not dry_run:
-            def do_backup():
-                b = run_backup(cfg, today=now.date(), **(backup_kwargs or {}))
-                names = ", ".join(("this laptop" if t["kind"] == "local" else t["kind"].replace("-", " ").title())
-                                  + ("" if t["ok"] else f" (FAILED: {t.get('error')})") for t in b["targets"])
-                return {"ok": b["ok"], "summary": f"{b['files']} files → {names}", "data": b}
-            record("Backup", do_backup)
+    record("Sync", lambda: (lambda s: {"ok": not s["errors"], "summary":
+                                      f"{s['indexed']} files indexed, {s['ingested']} inbox items"
+                                      + (f", {len(s['errors'])} errors" if s["errors"] else ""), "data": s})(hm.sync()))
+    if "maintainer" not in skip and not dry_run:
+        for project in cfg.projects:
+            if cfg.maintainer(project):
+                record(f"Summary maintainer · {project}", lambda p=project: run_maintainer(hm, p, days, log_dir))
+    changes = {d.isoformat(): ch.day_changes(hm, d) for d in days}
+    if "backup" not in skip and cfg.backup.get("enabled", True) and not dry_run:
+        def do_backup():
+            b = run_backup(cfg, today=now.date(), **(backup_kwargs or {}))
+            names = ", ".join(("this laptop" if t["kind"] == "local" else t["kind"].replace("-", " ").title())
+                              + ("" if t["ok"] else f" (FAILED: {t.get('error')})") for t in b["targets"])
+            return {"ok": b["ok"], "summary": f"{b['files']} files → {names}", "data": b}
+        record("Backup", do_backup)
 
-        digests = {d.isoformat(): hm.digest(day=d.isoformat()) for d in days}
-        report = _report(cfg, rd, days, steps, changes, digests, now)
-        notion_res, notion_rows, report_url = None, None, None
-        if "notion" not in skip and not dry_run:
-            token = get_secret("notion-token", cfg.home)
-            if not token and client is None:
-                steps.append({"name": "Notion export", "ok": None, "seconds": 0,
-                              "summary": "not set up: run `hivemind secrets set notion-token`"})
-            else:
-                def do_notion():
-                    nonlocal notion_rows, report_url
-                    ex = Exporter(cfg, client or NotionClient(token))
-                    rows, seen = [], {}
-                    try:
-                        mode = cfg.nightly.get("rows", "fill-gaps")
-                        for d in days:
-                            ds = d.isoformat()
-                            seen[ds] = ex.rows_on(ds)
-                            bodies = {}
-                            for r in digests[ds]["rows"]:
-                                label = r["properties"]["Assistant / Account"]
-                                key = f"{ds}|{r.get('project')}|{label}"
-                                mine = ch.filter_agent(changes[ds].get(r.get("project"), {}), label)
-                                bodies[key] = (f"Exported by Hivemind nightly ({host_name()}).\n" + r["content"] + "\n"
-                                               + ch.render(mine, "Changes to shared memory", 2))
-                            rows += ex.export_gap_rows(ds, digests[ds]["rows"], bodies, mode, existing=seen[ds])
-                        notion_rows = {ds: [p for p in pages if not _is_ours(p)] for ds, pages in seen.items()}
-                        made = sum(r["action"] == "created" for r in rows)
-                        upd = sum(r["action"] == "updated" for r in rows)
-                        skipped = sum(r["action"].startswith("skipped") for r in rows)
-                        summary = (f"{made} rows created, {upd} updated, {skipped} skipped (agent already logged), "
-                                   "report row written")
-                        final = _report(cfg, rd, days, steps + [{"name": "Notion export", "ok": True,
-                                                                 "summary": summary}], changes, digests, now)
-                        rep = ex.export_report(rd.isoformat(), final["row"], final["markdown"])
-                        report_url = "https://www.notion.so/" + rep["page_id"].replace("-", "")
-                    finally:
-                        ex.save()
-                    return {"ok": True, "summary": summary, "report": rep, "rows": rows, "warnings": ex.warnings,
-                            "api_calls": ex.client.calls}
-                notion_res = record("Notion export", do_notion)
-        report = _report(cfg, rd, days, steps, changes, digests, now)
-        email_res = None
-        if "email" not in skip and not dry_run and cfg.email.get("enabled", True):
-            email_res = record("Email recap", lambda: recap.run(
-                hm, days=days, steps=list(steps), changes=changes, digests=digests, attention=report["attention"],
-                notion_rows=notion_rows, state=state, now=now, report_url=report_url, **(email_kwargs or {})))
+    digests = {d.isoformat(): hm.digest(day=d.isoformat()) for d in days}
+    report = _report(cfg, rd, days, steps, changes, digests, now)
+    notion_res, notion_rows, report_url = None, None, None
+    if "notion" not in skip and not dry_run:
+        if not token and client is None:
+            steps.append({"name": "Notion export", "ok": None, "seconds": 0,
+                          "summary": "not set up: run `hivemind secrets set notion-token`"})
+        else:
+            def do_notion():
+                nonlocal notion_rows, report_url
+                ex = Exporter(cfg, client or NotionClient(token))
+                rows, seen = [], {}
+                try:
+                    mode = cfg.nightly.get("rows", "fill-gaps")
+                    for d in days:
+                        ds = d.isoformat()
+                        seen[ds] = ex.rows_on(ds)
+                        bodies = {}
+                        for r in digests[ds]["rows"]:
+                            label = r["properties"]["Assistant / Account"]
+                            key = f"{ds}|{r.get('project')}|{label}"
+                            mine = ch.filter_agent(changes[ds].get(r.get("project"), {}), label)
+                            bodies[key] = (f"Exported by Hivemind nightly ({host_name()}).\n" + r["content"] + "\n"
+                                           + ch.render(mine, "Changes to shared memory", 2))
+                        rows += ex.export_gap_rows(ds, digests[ds]["rows"], bodies, mode, existing=seen[ds])
+                    notion_rows = {ds: [p for p in pages if not _is_ours(p)] for ds, pages in seen.items()}
+                    made = sum(r["action"] == "created" for r in rows)
+                    upd = sum(r["action"] == "updated" for r in rows)
+                    skipped = sum(r["action"].startswith("skipped") for r in rows)
+                    summary = (f"{made} rows created, {upd} updated, {skipped} skipped (agent already logged), "
+                               "report row written")
+                    final = _report(cfg, rd, days, steps + [{"name": "Notion export", "ok": True,
+                                                             "summary": summary}], changes, digests, now)
+                    rep = ex.export_report(rd.isoformat(), final["row"], final["markdown"])
+                    report_url = "https://www.notion.so/" + rep["page_id"].replace("-", "")
+                finally:
+                    ex.save()
+                return {"ok": True, "summary": summary, "report": rep, "rows": rows, "warnings": ex.warnings,
+                        "api_calls": ex.client.calls}
+            notion_res = record("Notion export", do_notion)
+    report = _report(cfg, rd, days, steps, changes, digests, now)
+    email_res = None
+    if "email" not in skip and not dry_run and cfg.email.get("enabled", True):
+        email_res = record("Email recap", lambda: recap.run(
+            hm, days=days, steps=list(steps), changes=changes, digests=digests, attention=report["attention"],
+            notion_rows=notion_rows, state=state, now=now, report_url=report_url, **(email_kwargs or {})))
 
     ok = all(s.get("ok") is not False for s in steps)
     result = {"date": rd.isoformat(), "days": [d.isoformat() for d in days], "ok": ok, "dry_run": dry_run,
@@ -238,8 +281,9 @@ def run_nightly(hm, *, day: date | None = None, skip: set | None = None, client:
     if not dry_run:
         log_dir.mkdir(parents=True, exist_ok=True)
         atomic_write(log_dir / f"{rd.isoformat()}.json", json.dumps(result, indent=2, default=str))
-        if notion_res is None or notion_res.get("ok") is not False:
-            state["last_report_date"] = rd.isoformat()
+        state["last_local_report_date"] = max(local_date or "", rd.isoformat())
+        if notion_res and notion_res.get("ok"):
+            state["last_report_date"] = max(state.get("last_report_date") or "", rd.isoformat())
         state["last_run"] = now.isoformat()
         state["last_ok"] = ok
         atomic_write(state_path, json.dumps(state, indent=2))

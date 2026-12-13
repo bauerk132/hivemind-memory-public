@@ -62,7 +62,7 @@ def mail(home, tmp_path, monkeypatch):
         script.write_text(FAKE_WRITER.format(log=str(log), mode=mode), encoding="utf-8")
         toml = home / "hivemind.toml"
         base = toml.read_text().split("\n# ---- test email ----")[0]
-        toml.write_text(base + "\n# ---- test email ----\n[email]\nfrom = \"owner@example.com\"\nwriter = \"claude\"\n"
+        toml.write_text(base + "\n# ---- test email ----\n[email]\nenabled = true\nfrom = \"owner@example.com\"\nwriter = \"claude\"\n"
                         f"[email.writer_commands]\nclaude = [{json.dumps(sys.executable)}, {json.dumps(str(script))}]\n"
                         "[email.writer_env.claude]\nCLAUDE_CONFIG_DIR = \"~/definitely-not-a-claude-dir\"\n")
         if password:

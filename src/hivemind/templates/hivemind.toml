@@ -73,7 +73,8 @@ default_project = "Other"
 
 # ---------------------------------------------------------------- nightly job
 # `hivemind schedule install` runs `hivemind nightly` daily on this laptop:
-# sync → summary maintainer → backup → Notion report row (🐝, via the API) → recap email ([email] below).
+# sync → configured summary maintainers → optional backup, Notion report, and recap email.
+# Backup and email require enabled = true below; Notion requires a data-source ID and token.
 # Nothing here uses Notion AI credits.
 [nightly]
 time = "03:30"              # laptop local time; late-night sessions count toward the right day
