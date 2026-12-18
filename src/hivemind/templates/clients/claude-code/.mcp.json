@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hivemind": {
+      "type": "stdio",
+      "command": "{{PYTHON}}",
+      "args": ["-m", "hivemind", "serve"],
+      "env": {
+        "HIVEMIND_HOME": "{{HIVEMIND_HOME}}",
+        "HIVEMIND_AGENT": "${HIVEMIND_AGENT:-claude}"
+      }
+    }
+  }
+}

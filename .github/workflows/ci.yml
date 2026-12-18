@@ -1,0 +1,191 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install build tools
+        run: python -m pip install -r tools/build-requirements.txt
+      - name: Test release builder
+        run: |
+          python -m unittest discover -s tools -p test_build_release.py -v
+          python -m unittest discover -s tools -p test_check_release.py -v
+      - name: Build wheel from exact commit
+        run: python tools/build_release.py --commit "$GITHUB_SHA" --output-dir "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-wheel
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  installed-wheel:
+    needs: build-wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-wheel
+          path: ${{ runner.temp }}/release
+      - name: Check the same installed wheel
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=("$RUNNER_TEMP"/release/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python tools/check_release.py --wheel "${wheels[0]}" --manifest "$RUNNER_TEMP/release/manifest.json" --commit "$GITHUB_SHA" --mcp-version 2.3.0
+      - name: Install pinned build tools
+        run: python -m pip install -r tools/build-requirements.txt
+      - name: Rebuild and compare wheel bytes across platforms
+        shell: bash
+        run: |
+          python tools/build_release.py --commit "$GITHUB_SHA" --output-dir "$RUNNER_TEMP/rebuilt"
+          python -c 'import hashlib, pathlib, sys; a=list(pathlib.Path(sys.argv[1]).glob("*.whl")); b=list(pathlib.Path(sys.argv[2]).glob("*.whl")); assert len(a)==len(b)==1, "expected exactly one wheel per build"; assert hashlib.sha256(a[0].read_bytes()).digest()==hashlib.sha256(b[0].read_bytes()).digest(), "wheel bytes differ across platforms"' "$RUNNER_TEMP/release" "$RUNNER_TEMP/rebuilt"
+
+  mcp-1-compatibility:
+    needs: build-wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-wheel
+          path: ${{ runner.temp }}/release
+      - name: Check installed wheel with MCP 1.29
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=("$RUNNER_TEMP"/release/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python tools/check_release.py --wheel "${wheels[0]}" --manifest "$RUNNER_TEMP/release/manifest.json" --commit "$GITHUB_SHA" --mcp-version 1.29.0 --smoke-only
+
+  source-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install all test dependencies
+        run: python -m pip install '.[dev,adk,local-embeddings]' 'mcp==2.3.0' httpx
+      - name: Test search gate and benchmark tooling
+        run: python -m pytest -ra tools/test_rc_search_gate.py tools/test_search_benchmark.py
+      - name: Run complete source suite including semantic and ADK tests
+        env:
+          HIVEMIND_NO_KEYCHAIN: '1'
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed
+        run: python -m pytest -ra --junitxml="$RUNNER_TEMP/source-results.xml"
+      - name: Require optional coverage and no skipped tests
+        env:
+          RESULTS: ${{ runner.temp }}/source-results.xml
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          root = ET.parse(os.environ['RESULTS']).getroot()
+          cases = root.findall('.//testcase')
+          for module in ('test_adk', 'test_semantic', 'test_installer'):
+              matching = [case for case in cases if module in case.get('classname', '')]
+              if not matching or any(case.find('skipped') is not None for case in matching):
+                  raise SystemExit(f'Missing or skipped required tests: {module}')
+          skipped = [case.get('classname', '') + '::' + case.get('name', '')
+                     for case in cases if case.find('skipped') is not None]
+          if skipped:
+              raise SystemExit(f'Skipped tests: {skipped}')
+          PY
+
+  installer-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install and render a schedule in an isolated home
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/installer-home"
+          export HIVEMIND_HOME="$HOME/data"
+          export HIVEMIND_APP="$HOME/app"
+          export HIVEMIND_NO_KEYCHAIN=1
+          export FASTEMBED_CACHE_PATH="$HOME/model-cache"
+          mkdir -p "$HOME"
+          bash install.sh --no-schedule
+          test -x "$HOME/.local/bin/hivemind"
+          test -f "$HIVEMIND_HOME/hivemind.toml"
+          test -d "$HIVEMIND_APP/clients"
+          "$HOME/.local/bin/hivemind" --help
+          "$HOME/.local/bin/hivemind" schedule show > "$HOME/schedule.txt"
+          test -s "$HOME/schedule.txt"
+
+  windows-installer-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install in disposable runner profile without scheduling
+        shell: pwsh
+        run: |
+          $env:HOME = Join-Path $env:RUNNER_TEMP 'installer-home'
+          $env:USERPROFILE = $env:HOME
+          $env:HIVEMIND_HOME = Join-Path $env:HOME 'data'
+          $env:HIVEMIND_APP = Join-Path $env:HOME 'app'
+          $env:HIVEMIND_NO_KEYCHAIN = '1'
+          $env:FASTEMBED_CACHE_PATH = Join-Path $env:HOME 'model-cache'
+          New-Item -ItemType Directory -Force $env:HOME | Out-Null
+          if (Get-Command claude -ErrorAction SilentlyContinue) { throw 'Unexpected Claude CLI on disposable runner' }
+          & ./install.ps1 -NoSchedule
+          $hm = Join-Path $env:HIVEMIND_APP 'venv/Scripts/hivemind.exe'
+          if (!(Test-Path $hm) -or !(Test-Path "$env:HIVEMIND_HOME/hivemind.toml") -or !(Test-Path "$env:HIVEMIND_APP/clients")) { throw 'Installer output missing' }
+          & $hm --help
+          if ($LASTEXITCODE -ne 0) { throw 'CLI help failed' }
+          & $hm schedule show | Set-Content "$env:HOME/schedule.txt"
+          if ($LASTEXITCODE -ne 0 -or !(Get-Item "$env:HOME/schedule.txt").Length) { throw 'Schedule rendering failed' }
+

@@ -1,0 +1,21 @@
+# Codex CLI and the ChatGPT desktop app share ~/.codex/config.toml.
+# Codex sessions write as "codex". To make ChatGPT desktop write as "chatgpt-desktop", give it its own
+# profile/server entry (below) and enable that one in the desktop app.
+
+[mcp_servers.hivemind]
+command = "{{PYTHON}}"
+args = ["-m", "hivemind", "serve"]
+startup_timeout_sec = 20
+tool_timeout_sec = 60
+
+[mcp_servers.hivemind.env]
+HIVEMIND_HOME = "{{HIVEMIND_HOME}}"
+HIVEMIND_AGENT = "codex"
+
+# Optional second entry for ChatGPT desktop (disable `hivemind` there, enable this one):
+# [mcp_servers.hivemind-chatgpt]
+# command = "{{PYTHON}}"
+# args = ["-m", "hivemind", "serve"]
+# [mcp_servers.hivemind-chatgpt.env]
+# HIVEMIND_HOME = "{{HIVEMIND_HOME}}"
+# HIVEMIND_AGENT = "chatgpt-desktop"

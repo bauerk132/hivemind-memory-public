@@ -1,0 +1,72 @@
+// OpenCode 2.0: merge into ~/.config/opencode/opencode.jsonc (global) or ./opencode.jsonc (project).
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "hivemind": {
+        "type": "local",
+        "command": ["{{PYTHON}}", "-m", "hivemind", "serve"],
+        "environment": {
+          "HIVEMIND_HOME": "{{HIVEMIND_HOME}}",
+          "HIVEMIND_AGENT": "opencode"
+        }
+      }
+    }
+  },
+  "agents": {
+    // Opus plans; Sonnet advises with fresh context; Haiku does the cheap memory work.
+    "hivemind-planner": {
+      "description": "Planning and multi-step reasoning. Loads Hivemind context first and records decisions.",
+      "mode": "all",
+      "model": "anthropic/claude-opus-5-5"
+    },
+    "hivemind-advisor": {
+      "description": "Read-only fresh-context reviewer for plans, diffs and handoff completions. Returns a verdict.",
+      "mode": "subagent",
+      "model": "anthropic/claude-sonnet-5-5",
+      "steps": 12,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "hivemind_memory_write", "resource": "*", "effect": "deny" },
+        { "action": "hivemind_handoff_create", "resource": "*", "effect": "deny" }
+      ]
+    },
+    // Nightly summary maintainer, run headless by `hivemind nightly`:
+    //   opencode run --agent hivemind-maintainer "<prompt>"
+    // It may only use Hivemind tools. Set "model" to one your unlimited OpenCode plan covers.
+    "hivemind-maintainer": {
+      "description": "Nightly Hivemind summary maintainer: folds new decisions, gotchas and handoffs into each project's summary.",
+      "mode": "all",
+      "model": "anthropic/claude-opus-5-5",
+      "steps": 40,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "hivemind_handoff_create", "resource": "*", "effect": "deny" },
+        { "action": "hivemind_handoff_claim", "resource": "*", "effect": "deny" },
+        { "action": "hivemind_handoff_update", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "memory-researcher": {
+      "description": "Cheap lookup of shared memory: prior decisions, gotchas, what other agents did.",
+      "mode": "subagent",
+      "model": "anthropic/claude-haiku-5-5",
+      "steps": 8,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "memory-scribe": {
+      "description": "Session-end scribe: writes episode, decisions, gotchas and handoffs to Hivemind.",
+      "mode": "subagent",
+      "model": "anthropic/claude-haiku-5-5",
+      "steps": 10,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" }
+      ]
+    }
+  }
+}

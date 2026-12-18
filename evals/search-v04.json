@@ -1,0 +1,198 @@
+{
+  "schema": 1,
+  "documents": [
+    [
+      "a",
+      "alpha",
+      "decision",
+      "AX-101 rollback procedure",
+      "Restore snapshot and verify recovery."
+    ],
+    [
+      "b",
+      "alpha",
+      "decision",
+      "AX-102 release instructions",
+      "Publish build after approval."
+    ],
+    [
+      "c",
+      "alpha",
+      "decision",
+      "AX-103 storage choice",
+      "Use SQLite for storage."
+    ],
+    [
+      "d",
+      "alpha",
+      "decision",
+      "AX-104 storage choice alternative",
+      "Use PostgreSQL for storage."
+    ],
+    [
+      "e",
+      "beta",
+      "fact",
+      "BX-201 library hours",
+      "Library closes at nine."
+    ],
+    [
+      "f",
+      "beta",
+      "fact",
+      "BX-202 network repair",
+      "Restart router then test connectivity."
+    ],
+    [
+      "g",
+      "alpha",
+      "fact",
+      "AX-105 migration preflight",
+      "Verify backup before migration."
+    ],
+    [
+      "h",
+      "alpha",
+      "fact",
+      "AX-106 migration recovery",
+      "Restore backup if migration fails."
+    ],
+    [
+      "i",
+      "beta",
+      "fact",
+      "BX-203 stale instructions",
+      "Old instructions are archived."
+    ],
+    [
+      "j",
+      "beta",
+      "fact",
+      "BX-204 current instructions",
+      "Use the current procedure."
+    ]
+  ],
+  "queries": [
+    [
+      "alpha",
+      "How do we restore the AX-101 snapshot?",
+      [
+        "a"
+      ]
+    ],
+    [
+      "alpha",
+      "AX-102 release instructions",
+      [
+        "b"
+      ]
+    ],
+    [
+      "alpha",
+      "AX-103 storage choice",
+      [
+        "c"
+      ]
+    ],
+    [
+      "alpha",
+      "AX-104 storage alternative",
+      [
+        "d"
+      ]
+    ],
+    [
+      "beta",
+      "When does the BX-201 library close?",
+      [
+        "e"
+      ]
+    ],
+    [
+      "beta",
+      "How should BX-202 connectivity be repaired?",
+      [
+        "f"
+      ]
+    ],
+    [
+      "alpha",
+      "AX-105 migration preflight",
+      [
+        "g"
+      ]
+    ],
+    [
+      "alpha",
+      "AX-106 migration recovery",
+      [
+        "h"
+      ]
+    ],
+    [
+      "beta",
+      "BX-204 current instructions",
+      [
+        "j"
+      ]
+    ],
+    [
+      "alpha",
+      "migration backup restore",
+      [
+        "g",
+        "h"
+      ]
+    ],
+    [
+      "alpha",
+      "When does the BX-201 library close?",
+      []
+    ],
+    [
+      "beta",
+      "How do we restore AX-101?",
+      []
+    ],
+    [
+      "beta",
+      "What do the archived BX-203 instructions say?",
+      []
+    ],
+    [
+      "alpha",
+      "How do I recover a deleted customer invoice?",
+      []
+    ],
+    [
+      "beta",
+      "How do I change the wifi password?",
+      []
+    ],
+    [
+      "alpha",
+      "When is the next scheduled deployment?",
+      []
+    ],
+    [
+      "beta",
+      "What are the weekend opening hours?",
+      []
+    ],
+    [
+      "alpha",
+      "Who approved the PostgreSQL migration?",
+      []
+    ],
+    [
+      "beta",
+      "Where can I find the printer warranty?",
+      []
+    ],
+    [
+      "alpha",
+      "What is the cloud disaster recovery budget?",
+      []
+    ]
+  ]
+}

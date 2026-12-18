@@ -1,0 +1,31 @@
+{
+  "model": "claude-opus-5-5",
+  "env": {
+    "HIVEMIND_AGENT": "claude-primary",
+    "HIVEMIND_HOME": "{{HIVEMIND_HOME}}"
+  },
+  "permissions": {
+    "allow": [
+      "mcp__hivemind__memory_context",
+      "mcp__hivemind__memory_search",
+      "mcp__hivemind__memory_get",
+      "mcp__hivemind__handoff_list",
+      "mcp__hivemind__memory_digest",
+      "mcp__hivemind__memory_stats"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}} -m hivemind context --hook",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

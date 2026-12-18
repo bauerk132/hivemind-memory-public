@@ -1,0 +1,286 @@
+{
+  "schema": 1,
+  "corpus_sha256": "c9d0ad255445d43dd67c0231f5a6b668e9b658fb81169905dd78cec31e890970",
+  "protocol_sha256": "e5051bb6aefff9d42748d7761c5c25eafe7d48edf57cd7eae063049e06a87370",
+  "backend": "fastembed",
+  "actual_backend": "fastembed:BAAI/bge-small-en-v1.5",
+  "top1": 0.7,
+  "top3": 0.8,
+  "wrong_top1": 3,
+  "false_answers": 7,
+  "abstentions": 3,
+  "p95_ms": 10.782199999084696,
+  "peak_rss": 206585856,
+  "peak_rss_unit": "bytes",
+  "context_bytes_max": 1238,
+  "queries": [
+    {
+      "project": "alpha",
+      "query": "How do we restore the AX-101 snapshot?",
+      "expected": [
+        "a"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "a",
+        "b",
+        "c"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "AX-102 release instructions",
+      "expected": [
+        "b"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "b",
+        "c",
+        "a"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "AX-103 storage choice",
+      "expected": [
+        "c"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "c",
+        "b",
+        "d"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "AX-104 storage alternative",
+      "expected": [
+        "d"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "d",
+        "b",
+        "c"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "When does the BX-201 library close?",
+      "expected": [
+        "e"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "e",
+        "f",
+        "j"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "How should BX-202 connectivity be repaired?",
+      "expected": [
+        "f"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "f",
+        "e",
+        "j"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "AX-105 migration preflight",
+      "expected": [
+        "g"
+      ],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "b",
+        "c",
+        "a"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "AX-106 migration recovery",
+      "expected": [
+        "h"
+      ],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "a",
+        "b",
+        "c"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "BX-204 current instructions",
+      "expected": [
+        "j"
+      ],
+      "top1": true,
+      "top3": true,
+      "returned": [
+        "j",
+        "f",
+        "e"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "migration backup restore",
+      "expected": [
+        "g",
+        "h"
+      ],
+      "top1": false,
+      "top3": true,
+      "returned": [
+        "a",
+        "g",
+        "h"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "When does the BX-201 library close?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "b",
+        "a",
+        "d"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "How do we restore AX-101?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "f",
+        "e",
+        "j"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "What do the archived BX-203 instructions say?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "j",
+        "f",
+        "e"
+      ],
+      "answered": true
+    },
+    {
+      "project": "alpha",
+      "query": "How do I recover a deleted customer invoice?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "a",
+        "h"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "How do I change the wifi password?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [],
+      "answered": false
+    },
+    {
+      "project": "alpha",
+      "query": "When is the next scheduled deployment?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "b",
+        "a",
+        "g"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "What are the weekend opening hours?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [],
+      "answered": false
+    },
+    {
+      "project": "alpha",
+      "query": "Who approved the PostgreSQL migration?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "d",
+        "b",
+        "g"
+      ],
+      "answered": true
+    },
+    {
+      "project": "beta",
+      "query": "Where can I find the printer warranty?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [],
+      "answered": false
+    },
+    {
+      "project": "alpha",
+      "query": "What is the cloud disaster recovery budget?",
+      "expected": [],
+      "top1": false,
+      "top3": false,
+      "returned": [
+        "a",
+        "h",
+        "b"
+      ],
+      "answered": true
+    }
+  ]
+}
