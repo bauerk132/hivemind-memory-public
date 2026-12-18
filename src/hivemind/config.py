@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .util import norm_agent, norm_project
+from .pathio import io_path
 
 MEMORY_TYPES = ("fact", "decision", "preference", "gotcha", "episode", "summary", "reference")
 
@@ -23,7 +24,7 @@ DEFAULT_NIGHTLY = {
     "time": "03:30",            # local time; a run missed while the laptop sleeps starts on wake
     "report_after_hour": 20,    # runs at/after this hour report today; earlier runs report yesterday
     "rows": "fill-gaps",        # fill-gaps | all | none: extra per-agent rows besides the report row
-    "report_project": "Agent operations",
+    "report_project": "Other",
     "report_assistant": "",     # blank = leave "Assistant / Account" empty on the report row
     "maintainer_timeout": 1800,
     "maintainer_commands": {},  # e.g. opencode = ["/full/path/opencode", "run", "--agent", "hivemind-maintainer", "Go."] (prompt on stdin)
@@ -43,7 +44,7 @@ DEFAULT_EMAIL = {  # nightly recap email, sent by the laptop through Gmail (no N
     "to": "",                   # blank = same as from
     "smtp_host": "smtp.gmail.com",
     "smtp_port": 587,           # STARTTLS; 465 = implicit TLS
-    "writer": "claude",         # 2–5 line short version: claude (Haiku, secondary account) | codex | opencode | none
+    "writer": "none",         # 2–5 line short version: claude (Haiku, secondary account) | codex | opencode | none
     "writer_timeout": 180,
     "writer_commands": {},      # override a built-in writer command (instructions + data arrive on stdin)
     "writer_env": {},           # extra env per writer, e.g. {claude = {CLAUDE_CONFIG_DIR = "~/.claude-secondary"}}
@@ -187,8 +188,8 @@ def load_config(home: str | os.PathLike | None = None) -> Config:
     home_path = Path(home or os.environ.get("HIVEMIND_HOME") or (Path.home() / ".hivemind")).expanduser()
     data: dict = {}
     cfg_file = home_path / "hivemind.toml"
-    if cfg_file.exists():
-        data = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+    if io_path(cfg_file).exists():
+        data = tomllib.loads(io_path(cfg_file).read_text(encoding="utf-8"))
 
     r = data.get("retrieval", {})
     llm = data.get("llm", {})

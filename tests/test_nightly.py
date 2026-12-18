@@ -1,3 +1,4 @@
+from conftest import NOTION_TEST_ID
 """Nightly pipeline: changes, backups, Notion export (fake API), maintainer pass, scheduling, secrets."""
 
 import json
@@ -13,13 +14,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from hivemind import backup, changes, notion_push, schedule, secrets
-from conftest import NOTION_DATA_SOURCE_ID
 from hivemind.config import load_config
 from hivemind.core import Hivemind
 from hivemind.nightly import report_date, run_nightly
 
 ET = ZoneInfo("America/New_York")
-P = "agentscope"
+P = "sample-project"
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 
 
@@ -43,7 +43,7 @@ class FakeNotion:
 
     def seed(self, day, project, assistant, title="manual row"):
         pid = self._id()
-        self.pages[pid] = {"id": pid, "icon": None, "properties": self._stored({
+        self.pages[pid] = {"id": pid, "parent": {"type": "data_source_id", "data_source_id": NOTION_TEST_ID}, "icon": None, "properties": self._stored({
             "Entry": {"title": [{"text": {"content": title}}]}, "Date": {"date": {"start": day}},
             "Project": {"select": {"name": project}}, "Assistant / Account": {"select": {"name": assistant}}})}
         self.children[pid] = []
@@ -67,20 +67,25 @@ class FakeNotion:
                    and p["properties"].get("Date", {}).get("date", {}).get("start") == day]
             return ok({"results": res, "has_more": False})
         if method == "POST" and path == "/pages":
-            assert data["parent"] == {"type": "data_source_id", "data_source_id": NOTION_DATA_SOURCE_ID}
+            assert data["parent"] == {"type": "data_source_id", "data_source_id": NOTION_TEST_ID}
             for v in data["properties"].values():
                 for t in v.get("rich_text", []) + v.get("title", []):
                     assert len(t["text"]["content"]) <= 2000
             pid = self._id()
-            self.pages[pid] = {"id": pid, "icon": data.get("icon"), "properties": self._stored(data["properties"])}
+            self.pages[pid] = {"id": pid, "parent": data["parent"], "icon": data.get("icon"), "properties": self._stored(data["properties"])}
             self.children[pid] = [{"id": self._id(), **b} for b in data.get("children", [])]
-            return ok({"id": pid})
+            return ok(self.pages[pid])
+        if method == "GET" and path.startswith("/pages/"):
+            pid = path.split("/")[2]
+            if pid in self.trashed or pid not in self.pages:
+                return 404, {}, json.dumps({"message": "Could not find page"}).encode()
+            return ok(self.pages[pid])
         if method == "PATCH" and path.startswith("/pages/"):
             pid = path.split("/")[2]
             if pid in self.trashed or pid not in self.pages:
                 return 404, {}, json.dumps({"message": "Could not find page"}).encode()
             self.pages[pid]["properties"].update(self._stored(data["properties"]))
-            return ok({"id": pid})
+            return ok(self.pages[pid])
         if method == "GET" and "/children" in path:
             bid = path.split("/")[2]
             return ok({"results": self.children.get(bid, []), "has_more": False})
@@ -91,8 +96,17 @@ class FakeNotion:
             return ok({})
         if method == "PATCH" and path.endswith("/children"):
             bid = path.split("/")[2]
-            self.children.setdefault(bid, []).extend({"id": self._id(), **b} for b in data["children"])
-            return ok({})
+            added = [{"id": self._id(), **b} for b in data["children"]]
+            self.children.setdefault(bid, []).extend(added)
+            return ok({"results": added, "has_more": False})
+        if method == "PATCH" and path.startswith("/blocks/"):
+            bid = path.split("/")[2]
+            for kids in self.children.values():
+                for block in kids:
+                    if block["id"] == bid:
+                        block[block["type"]].update(data[block["type"]])
+                        return ok(block)
+            return 404, {}, b'{}'
         raise AssertionError(f"unexpected {method} {path}")
 
     def ours(self):
@@ -114,16 +128,16 @@ def test_day_changes_capture_decisions_supersedes_conflicts_and_summary_diff(hm)
     hm.write_memory(type="decision", title="Use SQLite WAL mode for the index", project=P, agent="codex",
                     supersedes=[a["id"]])
     hm.write_memory(type="gotcha", title="FTS5 needs porter tokenizer", project=P, agent="codex")
-    s1 = hm.write_memory(type="summary", title="agentscope summary", body="## Current state\nAlpha.", project=P,
+    s1 = hm.write_memory(type="summary", title="sample-project summary", body="## Current state\nAlpha.", project=P,
                          agent="claude-primary")
-    hm.write_memory(type="summary", title="agentscope summary v2", body="## Current state\nBeta.", project=P,
+    hm.write_memory(type="summary", title="sample-project summary v2", body="## Current state\nBeta.", project=P,
                     agent="claude-primary", supersedes=[s1["id"]])
     c = changes.day_changes(hm, today())[P]
     assert sorted(i["title"] for i in c["new"]["decision"]) == ["Use SQLite WAL mode for the index", "Use SQLite for the index"]
     assert c["superseded"][0]["by_title"] == "Use SQLite WAL mode for the index"
     diff = next(d for d in c["summary_diffs"] if d["previous_id"] == s1["id"])["diff"]
     assert "-Alpha." in diff and "+Beta." in diff
-    md = changes.render(c, "agentscope")
+    md = changes.render(c, "sample-project")
     assert "Replaced:" in md and "```diff" in md and "New gotcha: FTS5" in md
     only_codex = changes.filter_agent(c, "Codex")
     assert "decision" in only_codex["new"] and not only_codex["summary_diffs"]
@@ -133,7 +147,7 @@ def test_day_changes_capture_decisions_supersedes_conflicts_and_summary_diff(hm)
 def _fake_cloud(tmp_path):
     uh = tmp_path / "user"
     od = uh / "Library" / "CloudStorage" / "OneDrive-Personal"
-    gd = uh / "Library" / "CloudStorage" / "GoogleDrive-operator@example.com" / "My Drive"
+    gd = uh / "Library" / "CloudStorage" / "GoogleDrive-test@example.com" / "My Drive"
     od.mkdir(parents=True)
     gd.mkdir(parents=True)
     return uh, od, gd
@@ -148,14 +162,17 @@ def test_detect_cloud_roots_mac_and_windows_layouts(tmp_path):
     assert backup.detect_cloud_roots(tmp_path / "nohome", env={"OneDrive": str(win)})["onedrive"] == [win]
 
 
-def test_backup_mirror_snapshots_retention_and_forget(hm, tmp_path):
+def test_backup_mirror_snapshots_retention_and_forget(hm, tmp_path_factory):
+    # Keep the cloud target short enough for Windows' legacy path limit while
+    # preserving the realistic provider layout and full backup assertions.
+    tmp_path = tmp_path_factory.mktemp("b")
     uh, od, gd = _fake_cloud(tmp_path)
     hm.cfg.backup["local_dir"] = str(tmp_path / "laptop-backups")
     m = hm.write_memory(type="decision", title="Keep memories forever", project=P, agent="owner")
     gone = hm.write_memory(type="fact", title="Temporary note", project=P, agent="owner")
     d = today()
     res = backup.run_backup(hm.cfg, today=d, home_dir=uh, env={})
-    assert res["ok"] and {t["kind"] for t in res["targets"]} == {"onedrive", "google-drive", "local"}
+    assert res["ok"] and {t["kind"] for t in res["targets"]} == {"onedrive", "google-drive", "local"}, res
     host = backup.host_name()
     base = od / "Hivemind Backups" / host
     mirrored = {p.name for p in (base / "mirror").rglob("*.md")}
@@ -196,7 +213,7 @@ def test_restore_from_snapshot_roundtrip(hm, tmp_path, home):
 def test_payload_builders_never_invent_select_options_and_split_text():
     w = []
     props = notion_push.to_properties({"Entry": "x", "date:Date:start": "2026-10-15", "Assistant / Account": "ADK",
-                                       "Project": "Agent operations", "What was done": "a" * 4500,
+                                       "Project": "Sample project", "What was done": "a" * 4500,
                                        "Next owner": "Unassigned", "Work status": "Completed"},
                                       notion_push.DEFAULT_OPTIONS, w)
     assert "Assistant / Account" not in props and "ADK" in w[0]
@@ -221,7 +238,7 @@ def test_nightly_export_is_idempotent_fills_gaps_and_writes_report(hm):
     hm.create_handoff(title="Wire the router", next_step="Add tests", project=P, to_agent="codex",
                       from_agent="claude-primary")
     fake = FakeNotion()
-    manual = fake.seed(d, "Agent operations", "Claude", f"{d} — Claude's own row")
+    manual = fake.seed(d, "Sample project", "Claude", f"{d} — Claude's own row")
     res = run_nightly(hm, day=today(), skip={"maintainer", "backup"}, client=client(fake))
     assert res["ok"], res["steps"]
     ours = fake.ours()
@@ -229,21 +246,22 @@ def test_nightly_export_is_idempotent_fills_gaps_and_writes_report(hm):
     assert any(notion_push.REPORT_TITLE in t for t in titles)
     assert len(ours) == 2  # report + Codex gap row; Claude already logged its own row
     codex = next(p for p in ours.values() if p["properties"].get("Assistant / Account", {}).get("select", {}).get("name") == "Codex")
-    assert codex["properties"]["Project"]["select"]["name"] == "Agent operations"
+    assert codex["properties"]["Project"]["select"]["name"] == "Sample project"
     report = next(pid for pid, p in ours.items() if notion_push.REPORT_TITLE in title(p))
     body = "\n".join(b[b["type"]]["rich_text"][0]["text"]["content"] for b in fake.children[report] if b[b["type"]]["rich_text"])
     assert "Run status" in body and "Claude decided the router design" in body and "Changes to shared memory" in body
     assert fake.pages[manual]["properties"]["Entry"]["title"][0]["text"]["content"].endswith("own row")  # untouched
     n_children = len(fake.children[report])
-    # re-run: updates in place, no duplicates, body replaced (not appended)
+    # A changed report is staged on the same page; previous content remains.
     res2 = run_nightly(hm, day=today(), skip={"maintainer", "backup"}, client=client(fake))
-    assert res2["ok"] and len(fake.ours()) == 2 and len(fake.children[report]) == n_children
+    assert res2["ok"] and len(fake.ours()) == 2 and len(fake.children[report]) >= n_children
     notion = next(s for s in res2["steps"] if s["name"] == "Notion export")
     assert notion["report"]["action"] == "updated"
-    # the operator trashes the report page → next run recreates it
+    # A 404 could be a permission change; never create a duplicate automatically.
     fake.trashed.add(report)
     res3 = run_nightly(hm, day=today(), skip={"maintainer", "backup"}, client=client(fake))
-    assert next(s for s in res3["steps"] if s["name"] == "Notion export")["report"]["action"] == "created"
+    assert not next(s for s in res3["steps"] if s["name"] == "Notion export")["ok"]
+    fake.trashed.remove(report)
     # lost local state (new laptop): finds its own pages by the 🐝 icon instead of duplicating
     (hm.cfg.home / "log" / "notion-export.json").unlink()
     before = len(fake.ours())
@@ -389,8 +407,8 @@ def test_secrets_prefer_os_keychain(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- config / embedder
 def test_project_matched_by_folder_name_anywhere(hm, tmp_path):
-    hm.cfg.projects[P]["names"] = ["agentscope", "sprint1-staging"]
-    assert hm.cfg.project_for_path(tmp_path / "Documents" / "GitHub" / "agentscope" / "src") == P
+    hm.cfg.projects[P]["names"] = ["sample-project", "sprint1-staging"]
+    assert hm.cfg.project_for_path(tmp_path / "Documents" / "GitHub" / "sample-project" / "src") == P
     assert hm.cfg.project_for_path(tmp_path / "work" / "sprint1-staging") == P
     assert hm.cfg.project_for_path(tmp_path / "elsewhere") is None
 

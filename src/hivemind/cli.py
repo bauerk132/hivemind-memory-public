@@ -86,22 +86,39 @@ def _upsert_block(path: Path, block: str) -> str:
 
 
 # ---------------------------------------------------------------- commands
+def cmd_key_audit(args) -> None:
+    from .config import load_config
+    from .key_audit import activate_constraint, scan_keys
+
+    cfg = load_config(_home(args))
+    if args.enable_constraint:
+        report = activate_constraint(cfg)
+        report["constraint"] = "enabled"
+    else:
+        _, report = scan_keys(cfg)
+        report["constraint"] = "unchanged"
+    _out(report, True)
+    if report["collisions"] or report["errors"]:
+        raise SystemExit(1)
+
+
 def cmd_init(args) -> None:
     from .resources import template_text
+    from .pathio import io_path
 
     home = _home(args)
     for sub in ("memory", "handoffs/inbox", "proposals", "log", "index"):
-        (home / sub).mkdir(parents=True, exist_ok=True)
+        io_path(home / sub).mkdir(parents=True, exist_ok=True)
     with_perm = []
     try:
-        os.chmod(home, 0o700)  # memory is the operator's: keep other OS users out
+        os.chmod(io_path(home), 0o700)  # memory is the operator's: keep other OS users out
         with_perm.append("chmod 700")
     except OSError:
         pass
     toml = home / "hivemind.toml"
-    if not toml.exists() or args.force:
-        toml.write_text(_render(template_text("hivemind.toml"), home), encoding="utf-8")
-    (home / "AGENTS.md").write_text(template_text("AGENTS.md"), encoding="utf-8")
+    if not io_path(toml).exists() or args.force:
+        io_path(toml).write_text(_render(template_text("hivemind.toml"), home), encoding="utf-8")
+    io_path(home / "AGENTS.md").write_text(template_text("AGENTS.md"), encoding="utf-8")
     hm = _hm(args)
     _out({"home": str(home), "config": str(toml), "protocol": str(home / "AGENTS.md"), "permissions": with_perm,
           "index": hm.stats()["docs"], "next": [
@@ -114,13 +131,15 @@ def cmd_init(args) -> None:
 def cmd_serve(args) -> None:
     from .server import build_http_app, build_server
 
-    hm = _hm(args)
+    hm = _hm(args, auto_sync=False)
     if args.agent:
         hm.cfg.default_agent = args.agent
     elif not os.environ.get("HIVEMIND_AGENT"):
         hm.cfg.default_agent = "unknown"  # MCP clients must say who they are
     if not args.http:
-        build_server(hm, read_only=args.read_only or None).run("stdio")
+        server = build_server(hm, read_only=args.read_only or None, include_local_paths=args.include_local_paths)
+        hm.sync()
+        server.run("stdio")
         return
     import uvicorn
 
@@ -132,14 +151,19 @@ def cmd_serve(args) -> None:
     if args.path_token:  # connector server: its own token (falls back to http-token until rotated)
         def provider():
             return get_remote_token(home)[0]
-    else:  # main server: Muse's bearer token
+    else:  # main server: main client’s bearer token
         def provider():
-            return os.environ.get("HIVEMIND_TOKEN") or get_secret("http-token", home)
+            return get_secret("http-token", home)
     token = provider()
-    # The provider is re-read after a mismatch, so `remote setup --rotate` needs no restart.
-    app, path = build_http_app(hm, token=token, path_token=args.path_token, read_only=args.read_only or None,
+    # Provider-backed tokens refresh on expiry, so rotation needs no restart.
+    remote = args.path_token or args.host.lower() not in ("127.0.0.1", "localhost", "::1")
+    if remote and args.include_local_paths:
+        raise SystemExit("--include-local-paths is only available to trusted local clients")
+    app, path = build_http_app(hm, token=token, path_token=args.path_token, read_only=args.read_only or None, remote=remote,
+                               include_local_paths=args.include_local_paths,
                                allow_unauthenticated_localhost=args.insecure_localhost, token_provider=provider)
-    shown = path.replace(token, "<token>") if token else path
+    hm.sync()
+    shown = '/mcp/<token>' if args.path_token else path
     from contextlib import ExitStack
 
     headless = sys.stdout is None or sys.stderr is None
@@ -161,6 +185,42 @@ def cmd_sync(args) -> None:
 
 
 def cmd_reindex(args) -> None:
+    if args.verify_clean:
+        if args.full or args.verify:
+            raise HivemindError("--verify-clean cannot be combined with --full or --verify")
+        from types import SimpleNamespace
+        from .config import load_config
+        from .core import Hivemind
+        from .embed import get_embedder, HashEmbedder
+        from .outbound import models_allowed
+        from .pathio import io_path
+        from urllib.parse import quote
+
+        cfg = load_config(_home(args))
+        remote_provider = (cfg.embedder or "hash").lower() in {"openai", "voyage", "ollama"}
+        policy_fallback = remote_provider and not models_allowed(cfg, None)
+        if remote_provider and not policy_fallback:
+            _out({"ok": False, "mismatches": [], "errors": ["clean verification does not call remote embedders"]}, True)
+            sys.exit(1)
+        hm = object.__new__(Hivemind)
+        try:
+            hm.cfg = cfg
+            hm.embedder = HashEmbedder() if policy_fallback else get_embedder(cfg, local_files_only=True)
+            if policy_fallback:
+                hm.embedder.policy_fallback_from = cfg.embedder
+            db = sqlite3.connect("file:" + quote(str(io_path(cfg.db_path)), safe=":") + "?mode=ro", uri=True)
+            db.row_factory = sqlite3.Row
+            hm.index = SimpleNamespace(db=db)
+            try:
+                res = hm.verify_clean()
+            finally:
+                db.close()
+        except (sqlite3.Error, OSError, HivemindError) as exc:
+            res = {"ok": False, "mismatches": [], "errors": [str(exc)]}
+        _out(res, True)
+        if not res["ok"]:
+            sys.exit(1)
+        return
     hm = _hm(args, auto_sync=False)
     res = hm.sync(force=args.full)
     if args.verify:
@@ -182,6 +242,20 @@ def cmd_search(args) -> None:
         print(f"         {' '.join(h['snippet'].split())[:200]}")
     if not hits:
         print("no matches")
+
+
+def cmd_revision(args) -> None:
+    _out(_hm(args).open_revision(args.id, args.version, args.content_hash), True)
+
+
+def cmd_feedback(args) -> None:
+    hm = _hm(args)
+    if args.list:
+        from .search_feedback import evaluation_for_query, list_feedback
+        _out(evaluation_for_query(hm, args.query, args.project) if args.query else list_feedback(hm), True)
+    else:
+        revision = {"id": args.id, "version": args.version, "content_hash": args.content_hash}
+        _out(hm.search_feedback(args.query, args.project, revision, args.label, args.source_key), True)
 
 
 def cmd_context(args) -> None:
@@ -219,10 +293,16 @@ def cmd_add(args) -> None:
 def cmd_handoff(args) -> None:
     hm = _hm(args)
     if args.hcmd == "new":
+        try:
+            git_data = json.loads(args.git) if args.git else None
+        except ValueError:
+            from .errors import HivemindError
+            raise HivemindError("Invalid Git handoff JSON.") from None
         _out(hm.create_handoff(title=args.title, project=args.project, to_agent=args.to, goal=args.goal,
                                context=args.context, done=args.done, stopped_at=args.stopped_at,
                                next_step=args.next_step, acceptance=args.acceptance, evidence=args.evidence,
-                               priority=args.priority, idempotency_key=args.idempotency_key), True)
+                               priority=args.priority, idempotency_key=args.idempotency_key,
+                               git=git_data, deadline=args.deadline), True)
     elif args.hcmd == "list":
         rows = hm.list_handoffs(project=args.project, to_agent=args.to, status=args.status, limit=args.limit)
         if args.json:
@@ -232,20 +312,49 @@ def cmd_handoff(args) -> None:
             who = f" claimed by {r['claimed_by']}" if r.get("claimed_by") else ""
             print(f"{r['priority']} [{r['status']}{who}] {r['title']}  ({r['id']} v{r['version']}, "
                   f"{r['project']}, {r['from_agent']} → {r['to_agent']})")
+            if r.get("deadline"):
+                reminder = f" ({r['reminder']})" if r.get("reminder") else ""
+                print(f"     deadline: {r['deadline']}{reminder}")
             if r.get("next_step"):
                 print(f"     next: {r['next_step'][:160]}")
         if not rows:
             print("no handoffs")
+    elif args.hcmd == "renew":
+        _out(hm.renew_handoff(args.id, deadline=args.deadline, expected_version=args.expected_version,
+                              reason=args.reason), True)
+    elif args.hcmd == "recover":
+        _out(hm.recover_handoff(args.id, expected_version=args.expected_version,
+                                reason=args.reason, to_agent=args.to), True)
+    elif args.hcmd == "check":
+        _out(hm.check_handoff(args.id, checkout=args.checkout), True)
     elif args.hcmd == "claim":
-        _out(hm.transition_handoff(args.id, status="working", expected_version=args.expected_version), True)
+        _out(hm.transition_handoff(args.id, status="working", expected_version=args.expected_version,
+                                   checkout=args.checkout, override_git=args.override_git,
+                                   preview_token=args.preview_token), True)
     elif args.hcmd == "update":
         _out(hm.transition_handoff(args.id, status=args.status, note=args.note,
-                                   expected_version=args.expected_version), True)
+                                   expected_version=args.expected_version, checkout=args.checkout,
+                                   override_git=args.override_git,
+                                   preview_token=args.preview_token), True)
 
 
 def cmd_digest(args) -> None:
     d = _hm(args).digest(day=args.date, project=args.project)
     _out(d if args.json else d["markdown"], args.json)
+
+
+def cmd_review(args) -> None:
+    from .review import list_reviews, resolve_review, show_review
+
+    hm = _hm(args)
+    if args.rcmd == "list":
+        result = list_reviews(hm, args.project)
+    elif args.rcmd == "show":
+        result = show_review(hm, args.project, args.left, args.right)
+    else:
+        result = resolve_review(hm, args.project, args.left, args.right, token=args.token,
+                                action=args.action, reason=args.reason, winner=args.winner)
+    _out(result, True)
 
 
 def cmd_consolidate(args) -> None:
@@ -310,13 +419,38 @@ def cmd_install_rules(args) -> None:
 
 
 def cmd_doctor(args) -> None:
+    home = _home(args)
+    if args.restore_drill:
+        from .recovery import run_drill
+        result = run_drill(home, Path(args.restore_drill))
+        _out(result, True)
+        if not result.get("ok"):
+            sys.exit(1)
+        return
+
+    from .health import health_lines, health_report
+    report = health_report(home)
+    index = report["index"]
+    sync = index["sync"]
+    healthy = (report["config"]["status"] == "ok" and index["status"] == "ok" and index["integrity"]["status"] == "ok"
+               and sync["index_pending"] is False and sync["error_count"] in (0, None)
+               and sync.get("evidence") != "invalid"
+               and index["fallback"] != "unavailable")
+    if args.json:
+        _out(report, True)
+        if not healthy:
+            sys.exit(1)
+        return
+    for line in health_lines(report):
+        print(line)
+
     checks: list[tuple[str, bool, str]] = []
 
     def check(name, fn):
         try:
             ok, detail = fn()
         except Exception as e:  # noqa: BLE001
-            ok, detail = False, f"{type(e).__name__}: {e}"
+            ok, detail = False, f"{type(e).__name__}: check unavailable"
         checks.append((name, ok, detail))
 
     def py():
@@ -341,16 +475,15 @@ def cmd_doctor(args) -> None:
     hm_box = {}
 
     def engine():
-        hm = _hm(args)
-        hm_box["hm"] = hm
-        s = hm.stats()
-        fb = getattr(hm.embedder, "fallback_from", None)
-        return not fb, (f"embedder={s['embedder']}" + (f" (FALLBACK: {fb} unavailable; run `hivemind models pull`)"
-                        if fb else "") + f" llm={'on' if s['llm_enabled'] else 'off'} chunks={s['chunks']}")
+        from types import SimpleNamespace
+        from .config import load_config
+        cfg = load_config(home)
+        hm_box["hm"] = SimpleNamespace(cfg=cfg)
+        return index["fallback"] != "unavailable", "configuration loaded (read-only)"
 
     def index_ok():
-        v = hm_box["hm"].verify_index()
-        return v["ok"], f"{v['files']} files, {v['indexed']} indexed, orphans={v['orphan_chunks']}"
+        v = index["integrity"]
+        return healthy, f"integrity={v['status']}; latest sync errors={sync['error_count']}"
 
     def llm_key():
         hm = hm_box["hm"]
@@ -467,6 +600,8 @@ def cmd_secrets(args) -> None:
     elif args.scmd == "delete":
         _out({"removed": delete_secret(args.name, home)}, True)
     else:
+        if args.name in {'remote-token', 'http-token'} and os.environ.get(KNOWN[args.name]):
+            raise SystemExit(f"{KNOWN[args.name]} overrides the stored token; update the environment instead.")
         if args.generate:
             value = generate_token()
         elif not sys.stdin.isatty():
@@ -533,6 +668,7 @@ def cmd_nightly(args) -> None:
         _out(res, True)
     else:
         print(res["report_markdown"])
+        print("\nDestinations: " + json.dumps(res.get("destinations", {}), default=str), file=sys.stderr)
         print("\n" + ("OK" if res["ok"] else "Some steps failed (see above)"), file=sys.stderr)
     sys.exit(0 if res["ok"] else 1)
 
@@ -567,8 +703,12 @@ def cmd_recap(args) -> None:
     if token:
         try:
             ex = Exporter(cfg, NotionClient(token))
-            notion_rows = {ds: [p for p in ex.rows_on(ds) if not _is_ours(p)]}
-            pid = ex.state["pages"].get(f"{ds}|report")
+            pages = ex.rows_on(ds)
+            notion_rows = {ds: [p for p in pages if not _is_ours(p)]}
+            entry = ex.state.get("deliveries", {}).get(ex.delivery_key(f"{ds}|report"), {})
+            pid = entry.get("page_id") if entry.get("completed_digest") and not entry.get("pending") else None
+            if not any(p.get("id") == pid and _is_ours(p) and not p.get("archived") and not p.get("in_trash") for p in pages):
+                pid = None
             report_url = "https://www.notion.so/" + pid.replace("-", "") if pid else None
         except Exception as e:  # noqa: BLE001 - the recap still works from shared memory alone
             print(f"hivemind: Notion rows skipped ({e})", file=sys.stderr)
@@ -595,6 +735,18 @@ def cmd_recap(args) -> None:
         print(f"\nhivemind: {res['summary']}", file=sys.stderr)
     sys.exit(1 if res.get("ok") is False or (args.send and not res.get("message_id") and not res.get("skipped"))
              else 0)
+
+
+def cmd_delivery(args) -> None:
+    from datetime import date
+    from .delivery import Ledger
+    from .nightly import _Lock
+    home = _home(args)
+    date.fromisoformat(args.date)
+    with _Lock(home / 'log' / 'nightly.lock'):
+        ledger = Ledger(home)
+        ledger.resolve(args.date, args.recipient.strip().lower(), args.outcome)
+    print('Delivery record reconciled')
 
 
 def cmd_schedule(args) -> None:
@@ -648,9 +800,11 @@ def cmd_remote(args) -> None:
     from .secrets import generate_token, get_remote_token, set_secret
 
     home = _home(args)
+    if args.rcmd == 'setup' and args.rotate and os.environ.get('HIVEMIND_REMOTE_TOKEN'):
+        raise SystemExit('Cannot rotate while HIVEMIND_REMOTE_TOKEN overrides the stored token; update the environment instead.')
     token, source = get_remote_token(home)
     if args.rcmd == "setup" and (not token or args.rotate):
-        # Only remote-token is written. http-token (Muse's main-server token) is never touched here.
+        # Only remote-token is written. http-token (main client’s main-server token) is never touched here.
         set_secret("remote-token", generate_token(), home)
         token, source = get_remote_token(home)
     if not token:
@@ -660,13 +814,13 @@ def cmd_remote(args) -> None:
     out = {"chatgpt_connector_url": url, "token_source": source,
            "auth": "none (the token is in the URL; treat the URL as a password)"}
     if source.startswith("fallback:"):
-        out["note"] = ("The connector still shares the main server's http-token (Muse's token). "
-                       "`hivemind remote setup --rotate` gives the connector its own token and leaves Muse alone.")
+        out["note"] = ("The connector still shares the main server's http-token (main client’s token). "
+                       "`hivemind remote setup --rotate` gives the connector its own token and leaves main client alone.")
     out["steps"] = [
         "hivemind schedule install --remote   # keeps the read-only server running on 127.0.0.1:8765",
         (f"{ts or 'tailscale'} funnel --bg 8765   # publishes it at https://{host or '<machine>.<tailnet>.ts.net'}"),
         "ChatGPT → Settings → Apps & Connectors → Developer mode → add server: paste the URL, auth none",
-        "Rotate the connector token any time: hivemind remote setup --rotate (Muse keeps working; paste the new "
+        "Rotate the connector token any time: hivemind remote setup --rotate (main client keeps working; paste the new "
         "URL into ChatGPT; the running server picks up the new token within about 5 seconds, no restart)",
         "Check which token each server accepts: hivemind token check   |   copy: hivemind token copy connector",
     ]
@@ -792,6 +946,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent", help="who is acting (default $HIVEMIND_AGENT, or owner at a terminal)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    s = sub.add_parser("key-audit", help="audit legacy keys without changing the store")
+    s.add_argument("--enable-constraint", action="store_true", help="enable scoped uniqueness after a clean audit and index check")
+    s.set_defaults(fn=cmd_key_audit)
+
     s = sub.add_parser("init", help="create ~/.hivemind, config and protocol")
     s.add_argument("--force", action="store_true", help="overwrite hivemind.toml from the template")
     s.set_defaults(fn=cmd_init)
@@ -802,6 +960,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--path-token", action="store_true", help="put HIVEMIND_TOKEN in the URL path (ChatGPT web)")
     s.add_argument("--read-only", action="store_true")
+    s.add_argument("--include-local-paths", action="store_true", help="include paths for trusted local clients only")
     s.add_argument("--insecure-localhost", action="store_true", help="no token; localhost only; testing")
     s.set_defaults(fn=cmd_serve)
 
@@ -809,7 +968,24 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("reindex", help="rebuild the index from Markdown")
     s.add_argument("--full", action="store_true", help="re-embed everything")
     s.add_argument("--verify", action="store_true", help="check files, metadata, chunks, keyword index and vector sizes")
+    s.add_argument("--verify-clean", action="store_true", help="compare a temporary rebuilt index without changing the store")
     s.set_defaults(fn=cmd_reindex)
+
+    s = sub.add_parser("revision", help="open an exact search result revision")
+    s.add_argument("id")
+    s.add_argument("--version", required=True, type=int)
+    s.add_argument("--content-hash", required=True)
+    s.set_defaults(fn=cmd_revision)
+    s = sub.add_parser("feedback", help="record or list local search feedback")
+    s.add_argument("--list", action="store_true")
+    s.add_argument("--query")
+    s.add_argument("--project")
+    s.add_argument("--id")
+    s.add_argument("--version", type=int)
+    s.add_argument("--content-hash")
+    s.add_argument("--label", choices=("outdated", "wrong-project", "useful"))
+    s.add_argument("--source-key")
+    s.set_defaults(fn=cmd_feedback)
 
     s = sub.add_parser("search")
     s.add_argument("query")
@@ -850,6 +1026,8 @@ def build_parser() -> argparse.ArgumentParser:
     for f in ("goal", "context", "done", "stopped-at", "acceptance", "idempotency-key"):
         n.add_argument(f"--{f}")
     n.add_argument("--evidence", action="append")
+    n.add_argument("--git", help="JSON structured Git handoff metadata")
+    n.add_argument("--deadline", help="ISO timestamp including a timezone")
     n.add_argument("--priority", default="P3", choices=("P1", "P2", "P3", "P4"))
     lst = hs.add_parser("list")
     lst.add_argument("--project")
@@ -857,14 +1035,33 @@ def build_parser() -> argparse.ArgumentParser:
     lst.add_argument("--status", default="open")
     lst.add_argument("--limit", type=int, default=30)
     lst.add_argument("--json", action="store_true")
+    renew = hs.add_parser("renew")
+    renew.add_argument("id")
+    renew.add_argument("--deadline", required=True)
+    renew.add_argument("--expected-version", required=True, type=int)
+    renew.add_argument("--reason")
+    recover = hs.add_parser("recover")
+    recover.add_argument("id")
+    recover.add_argument("--expected-version", required=True, type=int)
+    recover.add_argument("--reason", required=True)
+    recover.add_argument("--to")
+    check = hs.add_parser("check")
+    check.add_argument("id")
+    check.add_argument("--checkout")
     c = hs.add_parser("claim")
     c.add_argument("id")
     c.add_argument("--expected-version", type=int)
+    c.add_argument("--checkout")
+    c.add_argument("--override-git", action="store_true")
+    c.add_argument("--preview-token")
     u = hs.add_parser("update")
     u.add_argument("id")
     u.add_argument("status", choices=("working", "input-required", "completed", "canceled", "rejected", "submitted"))
     u.add_argument("--note")
     u.add_argument("--expected-version", type=int)
+    u.add_argument("--checkout")
+    u.add_argument("--override-git", action="store_true")
+    u.add_argument("--preview-token")
     s.set_defaults(fn=cmd_handoff)
 
     s = sub.add_parser("digest", help="rows for the Notion Nightly Handoff Log")
@@ -872,6 +1069,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--project")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_digest)
+
+    s = sub.add_parser("review", help="review linked active memories locally")
+    reviews = s.add_subparsers(dest="rcmd", required=True)
+    listing = reviews.add_parser("list")
+    listing.add_argument("project")
+    show = reviews.add_parser("show")
+    show.add_argument("project")
+    show.add_argument("left")
+    show.add_argument("right")
+    resolve = reviews.add_parser("resolve")
+    resolve.add_argument("project")
+    resolve.add_argument("left")
+    resolve.add_argument("right")
+    resolve.add_argument("--token", required=True)
+    resolve.add_argument("--action", required=True, choices=("keep-both", "replace", "request-evidence"))
+    resolve.add_argument("--reason", required=True)
+    resolve.add_argument("--winner")
+    s.set_defaults(fn=cmd_review)
 
     s = sub.add_parser("consolidate", help="Haiku→Opus→Sonnet summary proposal (needs [llm])")
     s.add_argument("project")
@@ -896,7 +1111,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--claude-dir", help="Claude config dir (secondary account: its CLAUDE_CONFIG_DIR)")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_install_rules)
-    sub.add_parser("doctor", help="check install, index integrity and client wiring").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("doctor", help="check install, index integrity and client wiring")
+    s.add_argument("--restore-drill", metavar="SOURCE", help="verify an isolated restore from a snapshot")
+    s.add_argument("--json", action="store_true", help="emit structured health or drill results")
+    s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("secrets", help="store tokens in the OS keychain (never in hivemind.toml)")
     ss = s.add_subparsers(dest="scmd", required=True)
@@ -933,14 +1151,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("recap", help="preview (default) or send the nightly recap email for one date")
     s.add_argument("--date", help="YYYY-MM-DD (default: same rule as nightly)")
-    s.add_argument("--send", action="store_true", help="send it (once per date unless --force)")
-    s.add_argument("--force", action="store_true", help="send even if this date was already emailed")
+    s.add_argument("--send", action="store_true", help="send once per date and recipient")
+    s.add_argument("--force", action="store_true", help="include quiet days; does not bypass delivery safeguards")
     s.add_argument("--writer", choices=("claude", "codex", "opencode", "none"),
                    help="who writes the short version (default: [email] writer)")
     s.add_argument("--no-notion", action="store_true", help="don't read agent-written rows from Notion")
     s.add_argument("--check", action="store_true", help="test the Gmail connection and password (sends nothing)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_recap)
+
+    s = sub.add_parser("delivery", help="reconcile an email after checking the destination")
+    s.add_argument("--date", required=True, help="report date YYYY-MM-DD")
+    s.add_argument("--recipient", required=True, help="exact recipient email address")
+    s.add_argument("--outcome", choices=("sent", "retry"), required=True,
+                   help="confirmed sent, or confirmed not sent and safe to retry")
+    s.set_defaults(fn=cmd_delivery)
 
     s = sub.add_parser("schedule", help="install/remove the nightly job (launchd / Task Scheduler / systemd)")
     s.add_argument("action", choices=("show", "install", "remove"))
@@ -964,7 +1189,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--host", default="127.0.0.1")
     cp = ts_.add_parser("copy", help="copy to the clipboard without printing it")
     cp.add_argument("which", choices=("main", "connector"),
-                    help="main: Muse's bearer token; connector: the full ChatGPT/Claude connector URL")
+                    help="main: main client’s bearer token; connector: the full ChatGPT/Claude connector URL")
     s.set_defaults(fn=cmd_token)
     return p
 

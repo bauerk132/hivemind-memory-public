@@ -9,17 +9,21 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from email.utils import getaddresses
 from pathlib import Path
 
 from . import changes as ch
 from . import recap
-from .backup import host_name, run_backup
+from .backup import host_name, run_backup, resolve_targets
 from .errors import HivemindError
+from .outbound import models_allowed, scrub
+from .pathio import io_path
 from .notion_push import ICON, REPORT_TITLE, Exporter, NotionClient, _is_ours
 from .procs import EXTRA_PATH, run_tool, tool_env, which  # noqa: F401 (re-exported)
 from .secrets import get_secret
@@ -57,22 +61,22 @@ def report_date(cfg, now: datetime | None = None) -> date:
 
 class _Lock:
     def __init__(self, path: Path, stale_seconds: int = 3 * 3600):
-        self.path, self.stale = path, stale_seconds
+        self.path, self.stale = io_path(path), stale_seconds
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists() and time.time() - self.path.stat().st_mtime > self.stale:
-            self.path.unlink()
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as e:
-            raise HivemindError(f"Another nightly run holds {self.path}. Delete it if no run is in progress.") from e
-        with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps({"pid": os.getpid(), "started": datetime.now().isoformat()}))
+            self.db = sqlite3.connect(str(self.path), timeout=0)
+            self.db.execute('BEGIN EXCLUSIVE')
+        except sqlite3.Error as e:
+            if hasattr(self, 'db'):
+                self.db.close()
+            raise HivemindError('Another nightly run holds the delivery lock') from e
         return self
 
     def __exit__(self, *exc):
-        self.path.unlink(missing_ok=True)
+        self.db.rollback()
+        self.db.close()
 
 
 def _summary_id(hm, project: str) -> str | None:
@@ -83,6 +87,10 @@ def _summary_id(hm, project: str) -> str | None:
 
 def run_maintainer(hm, project: str, days: list[date], log_dir: Path, *, timeout: int | None = None) -> dict:
     cfg = hm.cfg
+    # The maintainer has MCP access beyond its prompt, so its actual scope is
+    # unknown unless every project allows external model access.
+    if not models_allowed(cfg, project) or not models_allowed(cfg, None):
+        return {"ok": None, "summary": "skipped: project policy prohibits external models"}
     maint = cfg.maintainer(project)
     family = (maint or "").split("-")[0].split(":")[0]
     cmds = {**DEFAULT_MAINTAINER_COMMANDS, **cfg.nightly.get("maintainer_commands", {})}
@@ -100,11 +108,11 @@ def run_maintainer(hm, project: str, days: list[date], log_dir: Path, *, timeout
         return {"ok": None, "summary": "skipped: nothing new since the last summary"}
     material = [c for c in (ch.day_changes(hm, d, project).get(project) for d in days) if c and not ch.is_empty(c)]
     text = "\n".join(ch.render(c) for c in material)
-    prompt = MAINTAINER_PROMPT.format(project=project, day=days[-1].isoformat(), tz=cfg.timezone,
-                                      changes=truncate(text, 6000))
+    prompt = scrub(MAINTAINER_PROMPT.format(project=project, day=days[-1].isoformat(), tz=cfg.timezone,
+                                            changes=truncate(scrub(text), 6000)))
     template = list(cmds[family])
     stdin = None if any("{prompt}" in a for a in template) else prompt  # {prompt} still works as an argument
-    argv = [a.replace("{prompt}", prompt).replace("{project}", project) for a in template]
+    argv = [a.replace("{prompt}", prompt).replace("{project}", scrub(project)) for a in template]
     exe = which(argv[0])
     if not exe:
         return {"ok": False, "summary": f"'{argv[0]}' not found. Set the full path in [nightly.maintainer_commands]."}
@@ -188,17 +196,52 @@ def _run_nightly(hm, *, day: date | None = None, skip: set | None = None, client
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     local_date = state.get("last_local_report_date") or state.get("last_report_date")
     token = get_secret("notion-token", cfg.home) if "notion" not in skip and not dry_run and client is None else None
-    markers = [local_date]
-    if "notion" not in skip and (dry_run or token or client is not None):
-        markers.append(state.get("last_report_date"))
+    notion_on = "notion" not in skip and not dry_run and bool(token or client is not None)
     email_on = "email" not in skip and not dry_run and recap.email_ready(cfg)
-    if email_on:
-        markers.append(state.get("last_email_date") or state.get("last_report_date"))
-    known = [date.fromisoformat(m) for m in markers if m]
-    last = min(known) if known else None  # the email and the Notion report each catch up what they missed
-    # catch up missed nights (≤7 days): the day after the last one reported, through rd
-    start = max(last + timedelta(days=1), rd - timedelta(days=6)) if last and last < rd else rd
-    days = [start + timedelta(days=i) for i in range((rd - start).days + 1)]
+    notion_destination = (cfg.notion.get("handoff_log") or "").replace("collection://", "").replace("-", "").lower()
+    email_destination = ",".join(sorted({a.lower() for _, a in getaddresses([recap.addresses(cfg)[1]]) if a}))
+    channels = ((notion_on, "notion_pending_days", notion_destination),
+                (email_on, "email_pending_days", email_destination))
+    # Legacy cursors predate destination identities; associate them once with
+    # the currently configured destination to preserve existing catch-up.
+    if state.get("last_report_date") and "last_notion_destination" not in state:
+        state["last_notion_destination"] = notion_destination
+    if state.get("last_email_date") and "last_email_destination" not in state:
+        state["last_email_destination"] = email_destination
+    for cursor_name, date_name, destination_name in (
+            ("notion_cursors", "last_report_date", "last_notion_destination"),
+            ("email_cursors", "last_email_date", "last_email_destination")):
+        cursors = state.setdefault(cursor_name, {})
+        if state.get(date_name) and state.get(destination_name):
+            cursors.setdefault(state[destination_name], state[date_name])
+    for _enabled, name, _destination in channels:
+        if isinstance(state.get(name), list):
+            # Older unscoped entries cannot safely be attributed to a new destination.
+            state[name + "_unscoped"] = state.pop(name)
+    def channel_days(cursor, pending_values=()):
+        last = date.fromisoformat(cursor) if cursor else None
+        first = max(last + timedelta(days=1), rd - timedelta(days=6)) if last and last < rd else rd
+        pending = [date.fromisoformat(v) for v in pending_values
+                   if (rd - timedelta(days=6)).isoformat() <= v <= rd.isoformat()]
+        if pending:
+            first = min(first, min(pending))
+        return [first + timedelta(days=i) for i in range((rd - first).days + 1)]
+
+    local_days = channel_days(local_date)
+    notion_days = channel_days(state["notion_cursors"].get(notion_destination) or local_date,
+                               state.get("notion_pending_days", {}).get(notion_destination, [])) if notion_on else []
+    email_days = channel_days(state["email_cursors"].get(email_destination) or local_date,
+                              state.get("email_pending_days", {}).get(email_destination, [])) if email_on else []
+    days = sorted(set(local_days + notion_days + email_days))
+    if not dry_run and (notion_on or email_on):
+        # Record all covered dates before work. Independent sets prevent an
+        # older manual backfill from clearing a later destination failure.
+        for enabled, name, destination, covered in (
+                (*channels[0], notion_days), (*channels[1], email_days)):
+            if enabled:
+                pending_by_destination = state.setdefault(name, {})
+                pending_by_destination[destination] = sorted(set(pending_by_destination.get(destination, [])) | {d.isoformat() for d in covered})
+        atomic_write(state_path, json.dumps(state, indent=2))
     steps: list[dict] = []
 
     def record(name: str, fn):
@@ -219,13 +262,14 @@ def _run_nightly(hm, *, day: date | None = None, skip: set | None = None, client
             if cfg.maintainer(project):
                 record(f"Summary maintainer · {project}", lambda p=project: run_maintainer(hm, p, days, log_dir))
     changes = {d.isoformat(): ch.day_changes(hm, d) for d in days}
+    backup_res = None
     if "backup" not in skip and cfg.backup.get("enabled", True) and not dry_run:
         def do_backup():
             b = run_backup(cfg, today=now.date(), **(backup_kwargs or {}))
             names = ", ".join(("this laptop" if t["kind"] == "local" else t["kind"].replace("-", " ").title())
                               + ("" if t["ok"] else f" (FAILED: {t.get('error')})") for t in b["targets"])
             return {"ok": b["ok"], "summary": f"{b['files']} files → {names}", "data": b}
-        record("Backup", do_backup)
+        backup_res = record("Backup", do_backup)
 
     digests = {d.isoformat(): hm.digest(day=d.isoformat()) for d in days}
     report = _report(cfg, rd, days, steps, changes, digests, now)
@@ -241,7 +285,7 @@ def _run_nightly(hm, *, day: date | None = None, skip: set | None = None, client
                 rows, seen = [], {}
                 try:
                     mode = cfg.nightly.get("rows", "fill-gaps")
-                    for d in days:
+                    for d in notion_days:
                         ds = d.isoformat()
                         seen[ds] = ex.rows_on(ds)
                         bodies = {}
@@ -258,25 +302,40 @@ def _run_nightly(hm, *, day: date | None = None, skip: set | None = None, client
                     skipped = sum(r["action"].startswith("skipped") for r in rows)
                     summary = (f"{made} rows created, {upd} updated, {skipped} skipped (agent already logged), "
                                "report row written")
-                    final = _report(cfg, rd, days, steps + [{"name": "Notion export", "ok": True,
-                                                             "summary": summary}], changes, digests, now)
+                    notion_keys = {d.isoformat() for d in notion_days}
+                    final = _report(cfg, rd, notion_days, steps + [{"name": "Notion export", "ok": True,
+                        "summary": summary}], {k: v for k, v in changes.items() if k in notion_keys},
+                        {k: v for k, v in digests.items() if k in notion_keys}, now)
                     rep = ex.export_report(rd.isoformat(), final["row"], final["markdown"])
                     report_url = "https://www.notion.so/" + rep["page_id"].replace("-", "")
                 finally:
                     ex.save()
-                return {"ok": True, "summary": summary, "report": rep, "rows": rows, "warnings": ex.warnings,
+                return {"ok": True, "summary": summary + f" → {report_url}", "report": rep, "rows": rows, "warnings": ex.warnings,
                         "api_calls": ex.client.calls}
             notion_res = record("Notion export", do_notion)
     report = _report(cfg, rd, days, steps, changes, digests, now)
     email_res = None
     if "email" not in skip and not dry_run and cfg.email.get("enabled", True):
+        email_coverage = email_days or local_days
+        email_keys = {d.isoformat() for d in email_coverage}
+        email_changes = {k: v for k, v in changes.items() if k in email_keys}
+        email_digests = {k: v for k, v in digests.items() if k in email_keys}
+        email_attention = _report(cfg, rd, email_coverage, steps, email_changes, email_digests, now)["attention"]
         email_res = record("Email recap", lambda: recap.run(
-            hm, days=days, steps=list(steps), changes=changes, digests=digests, attention=report["attention"],
-            notion_rows=notion_rows, state=state, now=now, report_url=report_url, **(email_kwargs or {})))
+            hm, days=email_coverage, steps=list(steps), changes=email_changes,
+            digests=email_digests, attention=email_attention,
+            notion_rows={k: v for k, v in notion_rows.items() if k in email_keys} if notion_rows else notion_rows,
+            state=state, now=now, report_url=report_url, **(email_kwargs or {})))
 
     ok = all(s.get("ok") is not False for s in steps)
+    targets = (backup_kwargs or {}).get('targets')
+    targets = targets if targets is not None else resolve_targets(cfg)
+    planned_backups = [str(Path(t['root']) / cfg.backup.get('folder_name', 'Hivemind Backups') / host_name()) for t in targets]
     result = {"date": rd.isoformat(), "days": [d.isoformat() for d in days], "ok": ok, "dry_run": dry_run,
               "steps": steps, "report_markdown": report["markdown"], "report_row": report["row"],
+              "destinations": {"notion": report_url or cfg.notion.get('handoff_log'),
+                               "email": recap.addresses(cfg)[1] or None, "planned_backups": planned_backups,
+                               "backups": (backup_res or {}).get("data", {}).get("targets", [])},
               "email": {k: email_res.get(k) for k in ("subject", "text", "writer", "message_id")} if email_res else None}
     if not dry_run:
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -284,6 +343,15 @@ def _run_nightly(hm, *, day: date | None = None, skip: set | None = None, client
         state["last_local_report_date"] = max(local_date or "", rd.isoformat())
         if notion_res and notion_res.get("ok"):
             state["last_report_date"] = max(state.get("last_report_date") or "", rd.isoformat())
+            state["last_notion_destination"] = notion_destination
+            state["notion_cursors"][notion_destination] = max(state["notion_cursors"].get(notion_destination, ""), rd.isoformat())
+            pending_by_destination = state.setdefault("notion_pending_days", {})
+            pending_by_destination[notion_destination] = sorted(set(pending_by_destination.get(notion_destination, [])) - {d.isoformat() for d in notion_days})
+        if email_res and email_res.get("ok"):
+            state["last_email_destination"] = email_destination
+            state["email_cursors"][email_destination] = max(state["email_cursors"].get(email_destination, ""), rd.isoformat())
+            pending_by_destination = state.setdefault("email_pending_days", {})
+            pending_by_destination[email_destination] = sorted(set(pending_by_destination.get(email_destination, [])) - {d.isoformat() for d in email_days})
         state["last_run"] = now.isoformat()
         state["last_ok"] = ok
         atomic_write(state_path, json.dumps(state, indent=2))
@@ -349,7 +417,7 @@ def _report(cfg, rd: date, days: list[date], steps: list[dict], changes: dict, d
     row = {
         "Entry": f"{rd.isoformat()} — {REPORT_TITLE}",
         "date:Date:start": rd.isoformat(),
-        "Project": cfg.nightly.get("report_project", "Agent operations"),
+        "Project": cfg.nightly.get("report_project", "Other"),
         "What was done": truncate(" · ".join(status_bits) or "Nightly run", 1900),
         "Stopped at": "",
         "Next step": truncate("; ".join(attention) or "Nothing needs you.", 1900),

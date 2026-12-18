@@ -60,7 +60,7 @@ def test_restore_rolls_back_swap_failure(tmp_path, monkeypatch):
     real_replace = os.replace
 
     def fail_stage(src, dst):
-        if str(src).startswith(str(tmp_path / ".home-restore-")):
+        if str(backup._display_path(src)).startswith(str(tmp_path / ".home-restore-")):
             raise OSError("swap failed")
         return real_replace(src, dst)
 
@@ -184,7 +184,12 @@ def test_mirror_read_error_stops_restore(tmp_path, monkeypatch):
     mirror = tmp_path / "mirror"
     mirror.mkdir()
 
+    original_walk = backup.os.walk
+
     def broken_walk(source, **kwargs):
+        if backup._display_path(source) != mirror:
+            yield from original_walk(source, **kwargs)
+            return
         kwargs["onerror"](OSError("unreadable"))
         yield
 
@@ -245,7 +250,12 @@ def test_backup_scan_error_does_not_prune_mirror(tmp_path, monkeypatch):
     mirror.mkdir()
     (mirror / "old").write_text("keep")
 
+    original_walk = backup.os.walk
+
     def broken_walk(source, **kwargs):
+        if backup._display_path(source) != home:
+            yield from original_walk(source, **kwargs)
+            return
         kwargs["onerror"](OSError("unreadable"))
         yield
 
@@ -289,3 +299,80 @@ def test_mirror_copies_same_size_quick_edit(tmp_path):
     os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
     backup._mirror(home, mirror)
     assert (mirror / "note").read_text() == "other"
+
+
+def test_restore_preserves_retired_token_and_adk_binding(tmp_path, monkeypatch):
+    from hivemind.secrets import get_secret, get_remote_token
+    home, mirror = tmp_path / 'home', tmp_path / 'mirror'
+    home.mkdir(); mirror.mkdir()
+    (mirror / 'hivemind.toml').write_text('', encoding='utf-8')
+    (mirror / 'http-token-source').write_text('file\n', encoding='ascii')
+    (mirror / 'remote-token-source').write_text('file\n', encoding='ascii')
+    (home / 'secrets').mkdir()
+    for token in ('http-token', 'remote-token'):
+        (home / 'secrets' / token).write_text('synthetic-retired', encoding='utf-8')
+        (home / (token + '-env-retired')).write_text('retired\n', encoding='ascii')
+    binding = 'a' * 64 + '\n'
+    (home / 'adk-user.sha256').write_text(binding, encoding='ascii')
+    monkeypatch.setenv('HIVEMIND_NO_KEYCHAIN', '1')
+    monkeypatch.delenv('HIVEMIND_TOKEN', raising=False)
+    monkeypatch.delenv('HIVEMIND_REMOTE_TOKEN', raising=False)
+    backup.restore(Config(home=home), mirror, force=True)
+    assert get_secret('http-token', home) is None
+    assert get_remote_token(home)[0] is None
+    assert (home / 'adk-user.sha256').read_text(encoding='ascii') == binding
+    assert (home / 'http-token-source').read_text(encoding='ascii') == 'pending\n'
+
+
+def test_restore_refuses_conflicting_adk_identity_without_swap(tmp_path):
+    home, mirror = tmp_path / 'home', tmp_path / 'mirror'
+    home.mkdir(); mirror.mkdir()
+    (home / 'adk-user.sha256').write_text('a' * 64, encoding='ascii')
+    (mirror / 'adk-user.sha256').write_text('b' * 64, encoding='ascii')
+    (mirror / 'hivemind.toml').write_text('', encoding='utf-8')
+    with pytest.raises(HivemindError, match='identity conflicts'):
+        backup.restore(Config(home=home), mirror, force=True)
+    assert (home / 'adk-user.sha256').read_text(encoding='ascii') == 'a' * 64
+    assert not list(tmp_path.glob('home.before-restore-*'))
+
+
+@pytest.mark.parametrize('name', ['delivery.json', 'nightly-state.json', 'notion-export.json'])
+def test_restore_refuses_rolled_back_delivery_state(tmp_path, name):
+    home, mirror = tmp_path / 'home', tmp_path / 'mirror'
+    (home / 'log').mkdir(parents=True); (mirror / 'log').mkdir(parents=True)
+    (mirror / 'hivemind.toml').write_text('', encoding='utf-8')
+    (home / 'log' / name).write_text('{"current": true}', encoding='utf-8')
+    (mirror / 'log' / name).write_text('{"old": true}', encoding='utf-8')
+    with pytest.raises(HivemindError, match='delivery state differs'):
+        backup.restore(Config(home=home), mirror, force=True)
+    assert (home / 'log' / name).read_text(encoding='utf-8') == '{"current": true}'
+    assert not list(tmp_path.glob('home.before-restore-*'))
+
+
+def test_fresh_restore_disables_snapshot_token_backends(tmp_path, monkeypatch):
+    from hivemind.secrets import get_secret, get_remote_token
+    mirror, home = tmp_path / 'mirror', tmp_path / 'home'
+    mirror.mkdir()
+    (mirror / 'hivemind.toml').write_text('', encoding='utf-8')
+    for name in ('http-token-source', 'remote-token-source'):
+        (mirror / name).write_text('keychain\n', encoding='ascii')
+    class Keyring:
+        def get_password(self, service, name): return 'synthetic-stale'
+    monkeypatch.setattr('hivemind.secrets._keyring', lambda: Keyring())
+    monkeypatch.delenv('HIVEMIND_TOKEN', raising=False)
+    monkeypatch.delenv('HIVEMIND_REMOTE_TOKEN', raising=False)
+    backup.restore(Config(home=home), mirror)
+    assert get_secret('http-token', home) is None
+    assert get_remote_token(home)[0] is None
+
+
+def test_restore_rejects_linked_local_secret(tmp_path, monkeypatch):
+    home, mirror = tmp_path / 'home', tmp_path / 'mirror'
+    (home / 'secrets').mkdir(parents=True); mirror.mkdir()
+    (mirror / 'hivemind.toml').write_text('', encoding='utf-8')
+    linked = home / 'secrets' / 'http-token'
+    linked.write_text('synthetic', encoding='utf-8')
+    original = backup._is_link
+    monkeypatch.setattr(backup, '_is_link', lambda path: path.name == linked.name or original(path))
+    with pytest.raises(HivemindError, match='Unsafe local secrets'):
+        backup.restore(Config(home=home), mirror, force=True)

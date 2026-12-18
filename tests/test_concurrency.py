@@ -3,7 +3,7 @@
 import multiprocessing as mp
 import os
 
-P = "agentscope"
+P = "sample-project"
 
 
 def _writer(home, agent, n, q):

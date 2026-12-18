@@ -5,7 +5,7 @@
   2–5 line "Short version" at the top. If that call fails, times out or returns junk, the email still goes out
   without it.
 * Sent through Gmail SMTP with an app password kept in the OS keychain (`hivemind secrets set gmail-app-password`).
-* Each date is emailed once (state in log/nightly-state.json); `hivemind recap --send --force` resends.
+* Delivery is tracked by date and recipient; uncertain outcomes require reconciliation.
 """
 
 from __future__ import annotations
@@ -18,12 +18,14 @@ import subprocess
 import tempfile
 from datetime import date, datetime
 from email.message import EmailMessage
-from email.utils import formataddr, formatdate, make_msgid
+from email.utils import formataddr, formatdate, make_msgid, getaddresses
 from pathlib import Path
 
 from . import changes as ch
 from .backup import host_name
 from .errors import HivemindError
+from .outbound import models_allowed, scrub
+from .delivery import Ledger, key as delivery_key
 from .notion_push import _is_ours, _select, _title
 from .procs import run_tool, tool_env, which
 from .secrets import get_secret
@@ -176,6 +178,8 @@ def clean_short(out: str) -> list[str] | None:
 
 def write_short_version(cfg, recap_md: str, *, writer: str | None = None, runner=run_tool) -> tuple[list | None, str]:
     """Returns (lines or None, note). Never raises."""
+    if not models_allowed(cfg, None):
+        return None, "short version skipped by project policy"
     em = cfg.email
     name = (writer or em.get("writer") or "none").lower()
     if name in ("none", "", "off", "template"):
@@ -195,7 +199,7 @@ def write_short_version(cfg, recap_md: str, *, writer: str | None = None, runner
         extra["CLAUDE_CODE_OAUTH_TOKEN"] = tok  # from `claude setup-token`, if the scheduler can't see the login
     extra.update(HIVEMIND_HOOKS="off", HIVEMIND_HOME=str(cfg.home), HIVEMIND_AGENT="recap-writer",
                  HIVEMIND_READ_ONLY="1")
-    prompt = WRITER_PROMPT + truncate(recap_md, 30000)
+    prompt = WRITER_PROMPT + truncate(scrub(recap_md), 30000)
     try:
         with tempfile.TemporaryDirectory(prefix="hivemind-recap-", ignore_cleanup_errors=True) as cwd:  # no project CLAUDE.md / AGENTS.md
             p = runner(argv, env=tool_env(exe, extra), cwd=cwd, input=prompt,
@@ -268,14 +272,21 @@ def _attempts(port: int) -> list[tuple[int, str]]:
     return a + [(465, "default")] if port != 465 else a
 
 
-def send(cfg, subject: str, text: str, password: str, *, smtp_factory=None) -> str:
+def send(cfg, subject: str, text: str, password: str, *, smtp_factory=None, message_id=None, before_send=None) -> str:
     """Gmail SMTP. Tries 587 STARTTLS, then AUTH LOGIN, then 465 TLS; a wrong password stops at once."""
     sender, to = addresses(cfg)
     if not sender:
         raise HivemindError("[email] from is empty in hivemind.toml")
+    unique = {}
+    for name, address in getaddresses([to]):
+        if address:
+            unique.setdefault(address.lower(), formataddr((name, address)))
+    if not unique:
+        raise HivemindError("No email recipient configured")
+    to = ", ".join(unique.values())
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, formataddr(("Hivemind", sender)), to
-    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), make_msgid(domain="hivemind.local")
+    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), message_id or make_msgid(domain="hivemind.local")
     msg.set_content(text)
     msg.add_alternative(to_html(text), subtype="html")
     host, port = cfg.email.get("smtp_host", "smtp.gmail.com"), int(cfg.email.get("smtp_port", 587))
@@ -283,15 +294,27 @@ def send(cfg, subject: str, text: str, password: str, *, smtp_factory=None) -> s
     ctx = ssl.create_default_context()
     tried = []
     for p, mech in _attempts(port):
+        sending = False
+        accepted = False
         try:
             with _connect(host, p, ctx, smtp_factory) as s:
                 _login(s, sender, pw, mech)
-                s.send_message(msg)
+                if before_send:
+                    before_send()
+                sending = True
+                refused = s.send_message(msg)
+                if refused:
+                    raise HivemindError('Some recipients were refused; reconcile delivery before retry')
+                accepted = True
             return msg["Message-ID"]
         except smtplib.SMTPAuthenticationError as e:
             raise HivemindError(f"Gmail rejected the app password ({e.smtp_code}). Make a new one at "
                                 "https://myaccount.google.com/apppasswords for " + sender + ". " + RESEND_HELP) from e
         except (smtplib.SMTPException, OSError) as e:  # disconnects, resets, TLS errors, timeouts
+            if accepted:  # QUIT failed after the server accepted the message
+                return msg["Message-ID"]
+            if sending:
+                raise HivemindError('Email outcome uncertain; reconcile before retry') from e
             tried.append(f"port {p}{' AUTH LOGIN' if mech == 'LOGIN' else ''}: {type(e).__name__}: {e}")
     raise HivemindError("Couldn't send through Gmail. Tried " + "; ".join(tried) + ". Usual causes: the saved "
                         "password isn't the 16-letter app password, or antivirus \"mail shield\" scanning is "
@@ -352,8 +375,36 @@ def run(hm, *, days: list[date], steps: list[dict], changes: dict, digests: dict
     cfg = hm.cfg
     ds = days[-1].isoformat()
     sent = state.setdefault("emails", {})
-    if send_mail and ds in sent and not force:
-        return {"ok": True, "summary": f"already sent for {ds} at {sent[ds].get('sent_at')}", "skipped": True}
+    destinations = sorted({addr.lower() for _, addr in getaddresses([addresses(cfg)[1]]) if addr})
+    ledger = Ledger(cfg.home) if send_mail else None
+    if ledger and destinations:
+        legacy = {d for report_day, data in sent.items() for d in data.get('days', [report_day])}
+        remaining = []
+        for day in days:
+            day_s = day.isoformat()
+            rows = [ledger.rows.get(delivery_key(day_s, dest)) for dest in destinations]
+            statuses = [row.get('status') if row else None for row in rows]
+            if any(s not in (None, 'sent', 'retry') for s in statuses):
+                return {"ok": False, "summary": "delivery outcome uncertain; reconcile before retry"}
+            # A legacy receipt has no destination identity, so conservatively avoid replay.
+            if not any(row.get('day') == day_s for row in ledger.rows.values()) and day_s in legacy:
+                continue
+            if all(s == 'sent' for s in statuses):
+                continue
+            if 'sent' in statuses:
+                return {"ok": False, "summary": "recipients have different delivery histories; reconcile before retry"}
+            remaining.append(day)
+        filtered = len(remaining) != len(days)
+        days = remaining
+        if not days:
+            return {"ok": True, "summary": f"already sent for {ds}", "skipped": True}
+        ds = days[-1].isoformat()
+        allowed_days = {d.isoformat() for d in days}
+        changes = {k: v for k, v in changes.items() if k in allowed_days}
+        digests = {k: v for k, v in digests.items() if k in allowed_days}
+        notion_rows = {k: v for k, v in notion_rows.items() if k in allowed_days} if notion_rows else notion_rows
+        if filtered:
+            attention = [f"{s['name']} failed: {s.get('summary')}" for s in steps if s.get('ok') is False]
     entries = collect_entries(days, digests, notion_rows)
     needs = needs_you(attention, entries)
     r = build(cfg, days, entries, needs, changes, steps, now, notion_note=_notion_note(notion_rows),
@@ -370,7 +421,13 @@ def run(hm, *, days: list[date], steps: list[dict], changes: dict, digests: dict
     res = {"subject": r["subject"], "text": text, "counts": r["counts"], "writer": note}
     if not send_mail:
         return {"ok": True, "summary": f"preview only ({note})", **res}
-    mid = send(cfg, r["subject"], text, password, smtp_factory=smtp_factory)
+    if not destinations:
+        raise HivemindError('No email recipient configured')
+    covered = [d.isoformat() for d in days]
+    mid = make_msgid(domain="hivemind.local")
+    mid = send(cfg, r["subject"], text, password, smtp_factory=smtp_factory, message_id=mid,
+               before_send=lambda: ledger.begin(covered, destinations, mid))
+    ledger.sent(covered, destinations)
     sent[ds] = {"sent_at": now.isoformat(), "message_id": mid, "subject": r["subject"],
                 "days": [d.isoformat() for d in days]}
     for old in sorted(sent)[:-90]:  # keep the last 90 dates

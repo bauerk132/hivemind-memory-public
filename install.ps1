@@ -1,4 +1,4 @@
-# Hivemind installer for Windows (PowerShell). Safe to re-run (updates the app, keeps your data and config).
+# Hivemind installer for Windows (PowerShell). Before upgrading, stop writers and jobs and back up the store and feedback database.
 #
 # RUN this file, don't paste its contents into PowerShell:
 #   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\hivemind-src\hivemind\install.ps1"
@@ -83,10 +83,11 @@ function Install-Hivemind {
     Write-Host "-> Scheduling the nightly job at $Time"
     $extra = @(); if ($Remote) { $extra += "--remote" }
     if (-not (Step { & $hm schedule install --time $Time @extra | Out-Null })) {
-      Write-Host "   (scheduler problem: run 'hivemind schedule show' and send the operator's assistant the output)" -ForegroundColor Yellow
+      Write-Host "   (scheduler problem: run 'hivemind schedule show' and inspect the output)" -ForegroundColor Yellow
     }
   }
-  Write-Host "-> Candidate backup targets (nightly backup is disabled in fresh configurations):"; Step { & $hm backup --list } | Out-Null
+  Write-Host "-> Backup targets:"; Step { & $hm backup --list } | Out-Null
+  Write-Host "Fresh installs disable nightly backup and email; configure destinations and enable them explicitly. Manual backup still writes to listed targets."
   Step { & $hm doctor } | Out-Null
   Write-Host @"
 
@@ -95,9 +96,9 @@ Hivemind is installed.
   Data:     $Data
   Configs:  $App\clients   (merge the OpenCode / Codex / Antigravity / Claude Desktop files; see README)
 
-Close this window, open a new PowerShell, then review the config (backup and email are disabled in fresh configurations).
-  1. Recap email:     hivemind secrets set gmail-app-password   (enable [email] and set from in config first)
-  2. Notion export:   hivemind secrets set notion-token         (set [notion] handoff_log in config first)
+Close this window, open a new PowerShell, then:
+  1. Recap email:     hivemind secrets set gmail-app-password   (paste; input stays hidden) then: hivemind recap --send
+  2. Notion export:   hivemind secrets set notion-token         (stored in Windows Credential Manager)
   3. Try it now:      hivemind nightly --dry-run
   4. ChatGPT web:     hivemind remote setup
 "@ -ForegroundColor Green

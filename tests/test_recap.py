@@ -25,7 +25,7 @@ if mode == "fail":
     print("Not logged in · Please run /login"); sys.exit(1)
 if mode == "junk":
     print("Not logged in · Please run /login"); sys.exit(0)
-print("```\n\x1b[1m- the operator: approve the AgentScope router handoff.\x1b[0m\n- Codex finished the detector tests.\n```")
+print("```\n\x1b[1m- the operator: approve the Sample project router handoff.\x1b[0m\n- Codex finished the detector tests.\n```")
 '''
 
 
@@ -91,7 +91,7 @@ def test_recap_email_includes_agent_rows_and_is_sent_once(mail):
     hm.transition_handoff(h["id"], status="working", agent="codex")
     hm.transition_handoff(h["id"], status="input-required", agent="codex", note="Need the staging DB url")
     fake = FakeNotion()
-    lov = fake.seed(d, "Portfolio website", "Lovable", f"{d} — Lovable hero section")
+    lov = fake.seed(d, "Sample website", "Lovable", f"{d} — Lovable hero section")
     fake.pages[lov]["properties"].update({
         "What was done": {"type": "rich_text", "rich_text": [{"plain_text": "Rebuilt the hero section"}]},
         "Next step": {"type": "rich_text", "rich_text": [{"plain_text": "the operator picks a headline"}]},
@@ -111,9 +111,9 @@ def test_recap_email_includes_agent_rows_and_is_sent_once(mail):
     assert "need you" in msg["Subject"] and "update" in msg["Subject"]
     text = msg.get_body(("plain",)).get_content()
     html = msg.get_body(("html",)).get_content()
-    assert "## Short version\n- the operator: approve the AgentScope router handoff." in text  # fences + ANSI stripped
+    assert "## Short version\n- the operator: approve the Sample project router handoff." in text  # fences + ANSI stripped
     assert "Lovable: Rebuilt the hero section" in text and "the operator picks a headline" in text  # Notion-only row
-    assert "Portfolio website · Lovable: the operator picks a headline — Needs verification" in text  # in Needs you
+    assert "Sample website · Lovable: the operator picks a headline — Needs verification" in text  # in Needs you
     assert "Handoff waiting on input" in text and "Claude decided the router design" in text
     assert "Full report in Notion: https://www.notion.so/" in text
     assert "<ul" in html and "Lovable" in html
@@ -124,11 +124,10 @@ def test_recap_email_includes_agent_rows_and_is_sent_once(mail):
     res2 = run_nightly(hm, day=today(), skip={"maintainer", "backup"}, client=client(fake),
                        email_kwargs={"smtp_factory": FakeSMTP})
     assert "already sent" in _email_step(res2)["summary"] and len(FakeSMTP.sent) == 1 and len(calls()) == 1
-    # --force path resends
+    # --force cannot bypass duplicate protection
     res3 = run_nightly(hm, day=today(), skip={"maintainer", "backup", "notion"},
                        email_kwargs={"smtp_factory": FakeSMTP, "force": True})
-    assert _email_step(res3)["ok"] and len(FakeSMTP.sent) == 2
-    assert "aren't included" in FakeSMTP.sent[1]["msg"].get_body(("plain",)).get_content()  # Notion skipped
+    assert _email_step(res3)["ok"] and len(FakeSMTP.sent) == 1
 
 
 @pytest.mark.parametrize("mode", ["fail", "junk"])
@@ -182,7 +181,7 @@ def test_subject_and_cleaning_rules():
 def test_recap_cli_preview_needs_no_password(tmp_path):
     home = tmp_path / "fresh"
     assert cli(home, "init").returncode == 0
-    cli(home, "add", "decision", "Router uses RRF", "--project", "agentscope", env_extra={"HIVEMIND_AGENT": "codex"})
+    cli(home, "add", "decision", "Router uses RRF", "--project", "sample-project", env_extra={"HIVEMIND_AGENT": "codex"})
     r = cli(home, "recap", "--date", today().isoformat(), "--writer", "none", "--no-notion")
     assert r.returncode == 0, r.stderr
     assert r.stdout.startswith("Subject: Hivemind recap — ") and "Router uses RRF" in r.stdout

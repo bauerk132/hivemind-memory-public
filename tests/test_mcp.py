@@ -13,9 +13,9 @@ from mcp.client.stdio import StdioServerParameters
 
 from hivemind.server import build_http_app, build_server
 
-P = "agentscope"
-READ_TOOLS = {"memory_context", "memory_search", "memory_get", "handoff_list", "memory_digest", "memory_stats"}
-WRITE_TOOLS = {"memory_write", "memory_update", "handoff_create", "handoff_claim", "handoff_update", "memory_sync"}
+P = "sample-project"
+READ_TOOLS = {"memory_context", "memory_search", "memory_get", "memory_open_revision", "handoff_list", "memory_digest", "memory_stats", "memory_since", "handoff_check"}
+WRITE_TOOLS = {"memory_write", "memory_update", "memory_acknowledge", "memory_search_feedback", "handoff_create", "handoff_claim", "handoff_update", "handoff_renew", "handoff_recover", "memory_sync"}
 REMOTE_WRITE_TOOLS = {"memory_write", "handoff_create", "handoff_claim", "handoff_update"}
 
 
@@ -59,7 +59,7 @@ def test_in_memory_tools_round_trip(make_hm):
             ctx = _data(await c.call_tool("memory_context", {"task": "uv", "project": P}))
             assert w["id"] in ctx and "data written by agents" in ctx
             proto = await c.read_resource("hivemind://protocol")
-            assert "Supersede, don't edit" in proto.contents[0].text
+            assert "supersede another author's record instead of editing it" in proto.contents[0].text
             bad = await c.call_tool("handoff_update", {"id": h["id"], "status": "completed"})
             assert bad.is_error  # needs a claim + note
     run(go)
@@ -75,6 +75,63 @@ def test_read_only_server_hides_write_tools(make_hm):
     run(go)
 
 
+def test_remote_server_without_hm_applies_read_only_before_sync(tmp_path, monkeypatch):
+    from hivemind.config import Config
+    from hivemind import config
+    cfg = Config(home=tmp_path / 'hm', embedder='hash')
+    cfg.inbox_dir.mkdir(parents=True)
+    note = cfg.inbox_dir / 'plan.md'
+    note.write_text('# Synthetic handoff\n\nDo work.', encoding='utf-8')
+    monkeypatch.setattr(config, 'load_config', lambda: cfg)
+    build_server(remote=True)
+    assert cfg.read_only and note.exists()
+
+
+def test_path_token_rejects_missing_token_even_if_localhost_insecure(make_hm):
+    with pytest.raises(SystemExit):
+        build_http_app(make_hm(), token=None, path_token=True, allow_unauthenticated_localhost=True)
+
+
+def test_remote_mcp_omits_paths_and_local_opt_in(make_hm):
+    hm = make_hm()
+    item = hm.write_memory(type='fact', title='Path evidence', body='see C:\\Users\\My Name\\private.txt',
+                           project=P, agent='codex', evidence=['/etc/private/file'])
+    async def go():
+        async with Client(build_server(hm, remote=True)) as client:
+            names = {t.name for t in (await client.list_tools()).tools}
+            assert names == READ_TOOLS
+            result = _data(await client.call_tool('memory_get', {'id': item['id']}))
+            assert 'path' not in result and 'private' not in json.dumps(result)
+            context = _data(await client.call_tool('memory_context', {'task': 'Path evidence', 'project': P}))
+            assert 'private' not in context
+            error = await client.call_tool('memory_get', {'id': '/etc/private/file'})
+            assert error.is_error and '/etc/private' not in str(error.content)
+            digest = _data(await client.call_tool('memory_digest', {}))
+            assert 'Assistant / Account' in json.dumps(digest)
+        async with Client(build_server(hm, include_local_paths=True)) as client:
+            result = _data(await client.call_tool('memory_get', {'id': item['id']}))
+            assert result['path'] == item['path']
+        with pytest.raises(ValueError):
+            build_http_app(hm, token='local-test-token', remote=True, include_local_paths=True)
+    run(go)
+
+
+def test_local_sync_errors_omit_paths_unless_opted_in(make_hm, monkeypatch):
+    hm = make_hm()
+    path = 'C:\\Users\\example\\private.txt'
+    monkeypatch.setattr(hm, 'sync', lambda: {'errors': [f'{path}: invalid document']})
+
+    async def go():
+        async with Client(build_server(hm)) as client:
+            result = _data(await client.call_tool('memory_sync', {}))
+            assert 'private.txt' not in json.dumps(result)
+            assert '[local path omitted]' in result['errors'][0]
+        async with Client(build_server(hm, include_local_paths=True)) as client:
+            result = _data(await client.call_tool('memory_sync', {}))
+            assert path in result['errors'][0]
+    run(go)
+
+
 def _stdio(home, agent):
     env = {**os.environ, "HIVEMIND_HOME": str(home), "HIVEMIND_AGENT": agent}
     return StdioServerParameters(command=sys.executable, args=["-m", "hivemind", "serve"], env=env)
@@ -86,7 +143,7 @@ def test_stdio_two_agents_share_one_store(home):
     async def go():
         async with Client(_stdio(home, "codex")) as codex, Client(_stdio(home, "claude-secondary")) as claude:
             h = _data(await codex.call_tool("handoff_create", {
-                "title": "Review AGS-007 diff", "next_step": "Run the G2 reviewer on branch ags-007", "project": P,
+                "title": "Review TASK-007 diff", "next_step": "Run the G2 reviewer on branch task-007", "project": P,
                 "to_agent": "claude", "idempotency_key": "codex-sess-1:handoff"}))
             await claude.call_tool("memory_sync", {})
             mine = _data(await claude.call_tool("handoff_list", {"to_agent": "claude-secondary"}))
@@ -96,8 +153,13 @@ def test_stdio_two_agents_share_one_store(home):
             again = await codex.call_tool("handoff_claim", {"id": h["id"]})
             assert again.is_error
             dup = _data(await codex.call_tool("handoff_create", {
-                "title": "Review AGS-007 diff", "next_step": "x", "project": P, "idempotency_key": "codex-sess-1:handoff"}))
+                "title": "Review TASK-007 diff", "next_step": "Run the G2 reviewer on branch task-007", "project": P,
+                "to_agent": "claude", "idempotency_key": "codex-sess-1:handoff"}))
             assert dup["status"] == "duplicate"
+            mismatch = await codex.call_tool("handoff_create", {
+                "title": "Review TASK-007 diff", "next_step": "x", "project": P,
+                "idempotency_key": "codex-sess-1:handoff"})
+            assert mismatch.is_error
     run(go)
 
 
@@ -177,7 +239,7 @@ def test_http_path_token_auth_responses(tmp_path):
 
     h = tmp_path / "hm"
     h.mkdir()
-    repo = tmp_path / "code" / "agentscope"
+    repo = tmp_path / "code" / "sample-project"
     repo.mkdir(parents=True)
     (h / "hivemind.toml").write_text(
         f'timezone = "America/New_York"\n[retrieval]\nembedder = "hash"\nsync_interval = 0\n'
@@ -281,6 +343,25 @@ def test_http_path_token_defaults_to_read_only_from_config(make_hm):
     finally:
         server.should_exit = True
         t.join(5)
+
+
+def test_bearer_defaults_remote_and_path_token_cannot_be_marked_local(make_hm):
+    hm = make_hm()
+    build_http_app(hm, token='bearer-token-value')
+    assert hm.cfg.read_only
+    with pytest.raises(ValueError):
+        build_http_app(make_hm(), token='path-token-value', path_token=True, remote=False, include_local_paths=True)
+
+
+def test_invalid_remote_read_only_config_fails_closed(make_hm):
+    hm = make_hm()
+    hm.cfg.remote['read_only'] = 0
+    server = build_server(hm, remote=True)
+    async def go():
+        async with Client(server) as client:
+            names = {t.name for t in (await client.list_tools()).tools}
+            assert names == READ_TOOLS
+    run(go)
 
 
 def test_http_path_token_remote_write_exposes_only_scoped_tools(tmp_path):

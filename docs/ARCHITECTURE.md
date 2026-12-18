@@ -5,7 +5,7 @@
 | Requirement | Choice | Why |
 |---|---|---|
 | Seven clients, three vendors, all read and write | **One MCP server** (stdio per client, optional Streamable HTTP) | Every target speaks MCP: Claude Code/Desktop, Codex CLI + ChatGPT desktop (shared `~/.codex/config.toml`), OpenCode V2 `mcp.servers`, Antigravity `mcp_config.json`, ADK `McpToolset`. ChatGPT web is remote-only (SSE/streaming HTTP, OAuth or no auth). |
-| the operator can inspect and fix memory by hand | **Markdown + YAML frontmatter is the source of truth**; SQLite is derived | Same approach as Basic Memory (Markdown + SQLite FTS5 + sqlite-vec). Files survive tool churn and work with git and grep. |
+| An operator can inspect and fix memory by hand | **Markdown + YAML frontmatter is the source of truth**; SQLite is derived | Same approach as Basic Memory (Markdown + SQLite FTS5 + sqlite-vec). Files survive tool churn and work with git and grep. |
 | Many processes, one store | Atomic temp-file + `fsync` + rename; SQLite WAL with `BEGIN IMMEDIATE`; a generation counter invalidates each process's vector cache | Each client spawns its own server, so there's no daemon to babysit. |
 | Good recall from short, messy agent notes | **Hybrid retrieval**: FTS5 BM25 + cosine vectors → Reciprocal Rank Fusion → recency half-life × importance × project boost → MMR diversity → optional Haiku rerank | BM25 catches ids, paths and error strings; vectors catch paraphrase (with fastembed); RRF needs no score calibration. Same pattern as agent-memory-store (BM25 + vectors + RRF). |
 | Handoffs that don't get double-worked | Handoff docs with **A2A task states** (`submitted → working → input-required → completed/canceled/rejected`), exclusive claim, required notes, optimistic versions | Maps 1:1 onto A2A/ADK, so ADK agents and remote A2A agents can join later without a new model. |
@@ -20,7 +20,7 @@
   memory/<project>/<type>/<id>-<slug>.md
   handoffs/<project>/<id>-<slug>.md
   handoffs/inbox/          drop any .md/.txt → becomes a handoff (or memory with kind: memory)
-  proposals/               consolidation proposals awaiting the operator/maintainer
+  proposals/               consolidation proposals awaiting operator/maintainer
   log/events.jsonl         append-only audit trail (writes, claims, duplicates, removals, tombstones)
   index/hivemind.db        derived: docs, chunks, chunks_fts, embeddings
   .trash/                  hard-deleted files (forget)
@@ -76,7 +76,7 @@ with `supersedes=[id]`.
 - **Sonnet 5.5**: advisor.
 - Claude Code's built-in advisor (`advisorModel`, `/advisor`) only pairs an Opus 5/5.5 main model with
   Fable or Opus 5+. Sonnet therefore runs as a fresh-context **subagent** (`.claude/agents/hivemind-advisor.md`,
-  `model: claude-sonnet-5-5`, read-only tools). This matches how AgentScope already runs its G2 reviewer.
+  `model: claude-sonnet-5-5`, read-only tools).
 - OpenCode V2 uses the same three roles as `agents` entries (`anthropic/claude-*-5-5`).
 - Server-side calls use the Anthropic API (billed per token, separate from Claude subscriptions).
 
@@ -172,14 +172,16 @@ with `supersedes=[id]`.
 - **One scheduled process** (`hivemind nightly`) does sync → maintainer pass → backup → Notion export →
   recap email. Each
   step is recorded with ok / failed / skipped; failures surface in the 🐝 report row ("Needs verification",
-  Next owner = the operator) instead of aborting. A lock file prevents overlapping runs; missed nights are caught up.
+  Next owner = operator) instead of aborting. A process-held SQLite lock prevents overlapping runs and is released on exit; missed nights are caught up.
 - **Summary maintainer** is a headless CLI (`opencode run --agent hivemind-maintainer`) talking to Hivemind
   over its own stdio MCP server with `HIVEMIND_AGENT=opencode`, so the existing maintainer-only rule for
   `summary` applies unchanged. It only runs when something changed since the last summary.
 - **Notion export** uses the public API (Notion-Version 2025-09-03, `data_source_id` parent) with an
   internal-integration token from the OS keychain. It never invents select options, never edits rows it
-  didn't create (its pages carry a 🐝 icon), and is idempotent through `log/notion-export.json`, falling
-  back to finding its own pages by icon when that state is lost.
+  didn't create (its pages carry a 🐝 icon), and tracks delivery through `log/notion-export.json`. Updates
+  append verified generations and a retirement notice; existing blocks and page properties are preserved.
+  New generated property values appear in the generation body. Lost or ambiguous state requires reconciliation;
+  a bee icon alone does not establish identity. See [Notion delivery](notion-delivery.md).
 - **Email** is built and sent by the laptop (`recap.py`), not by a Notion custom agent, because Notion AI
   credits are scarce (v0.2.1 change). Subject, counts and details come from code (exact, zero tokens). One
   optional headless call writes the 2–5 line short version: Claude Haiku via `claude -p` on the secondary
@@ -187,7 +189,8 @@ with `supersedes=[id]`.
   servers, `HIVEMIND_HOOKS=off`, run in an empty temp dir; output is cleaned and rejected if it looks like an
   error, and any failure falls back to the code-built email. The writer is told the data is untrusted.
   Sending is Gmail SMTP (587 STARTTLS) with an app password from the keychain. The writer only runs once the
-  email is set up, each date is sent once, and the catch-up range starts after the last date emailed.
+  email is set up. Durable intent records cover each date and recipient before SMTP submission; uncertain
+  outcomes require manual reconciliation, and catch-up filters already-sent dates. See [delivery recovery](delivery.md).
   Trade-off: no independent "it didn't run" alarm. If the laptop is off, nothing arrives until it wakes, and
   then a catch-up email covers the gap.
 - **Backups** never place the live SQLite file in a sync folder; zips hold a copy made with SQLite's

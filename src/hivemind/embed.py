@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import HivemindError
+from .outbound import scrub
 
 
 def _normalize_rows(arr: np.ndarray) -> np.ndarray:
@@ -74,7 +75,7 @@ class HashEmbedder:
 class FastEmbedEmbedder:
     min_similarity = 0.55  # cosine floor below which a vector hit is noise
     related_similarity = 0.85  # same-topic threshold used to flag possible conflicts
-    def __init__(self, model: str = "", cache_dir: str | None = None):
+    def __init__(self, model: str = "", cache_dir: str | None = None, *, local_files_only: bool = False):
         try:
             from fastembed import TextEmbedding
         except ImportError as e:
@@ -83,7 +84,8 @@ class FastEmbedEmbedder:
         # fastembed defaults to a temp dir that the OS clears; keep the model somewhere stable so it works offline.
         cache = cache_dir or os.environ.get("FASTEMBED_CACHE_PATH") or str(Path.home() / ".cache" / "hivemind" / "fastembed")
         try:
-            self._model = TextEmbedding(model_name=self.model_name, cache_dir=cache)
+            kwargs = {"local_files_only": True} if local_files_only else {}
+            self._model = TextEmbedding(model_name=self.model_name, cache_dir=cache, **kwargs)
         except Exception as e:  # noqa: BLE001 - e.g. first run offline, model not downloaded yet
             raise HivemindError(f"fastembed could not load {self.model_name} from {cache}: {e}") from e
         self.name = f"fastembed:{self.model_name}"
@@ -102,7 +104,7 @@ class OllamaEmbedder:
         self.name = f"ollama:{self.model}"
 
     def embed(self, texts: list[str], kind: str = "document") -> np.ndarray:
-        data = _post_json(f"{self.host}/api/embed", {"model": self.model, "input": list(texts)}, {})
+        data = _post_json(f"{self.host}/api/embed", {"model": self.model, "input": [scrub(t) for t in texts]}, {})
         return _normalize_rows(np.array(data["embeddings"], dtype=np.float32))
 
 
@@ -117,7 +119,7 @@ class VoyageEmbedder:
         self.name = f"voyage:{self.model}"
 
     def embed(self, texts: list[str], kind: str = "document") -> np.ndarray:
-        payload = {"model": self.model, "input": list(texts), "input_type": "query" if kind == "query" else "document"}
+        payload = {"model": self.model, "input": [scrub(t) for t in texts], "input_type": "query" if kind == "query" else "document"}
         data = _post_json("https://api.voyageai.com/v1/embeddings", payload, {"authorization": f"Bearer {self.key}"})
         rows = sorted(data["data"], key=lambda d: d["index"])
         return _normalize_rows(np.array([r["embedding"] for r in rows], dtype=np.float32))
@@ -136,22 +138,22 @@ class OpenAIEmbedder:
     def embed(self, texts: list[str], kind: str = "document") -> np.ndarray:
         data = _post_json(
             "https://api.openai.com/v1/embeddings",
-            {"model": self.model, "input": list(texts)},
+            {"model": self.model, "input": [scrub(t) for t in texts]},
             {"authorization": f"Bearer {self.key}"},
         )
         rows = sorted(data["data"], key=lambda d: d["index"])
         return _normalize_rows(np.array([r["embedding"] for r in rows], dtype=np.float32))
 
 
-def get_embedder(cfg):
+def get_embedder(cfg, *, local_files_only: bool = False):
     kind = (cfg.embedder or "hash").lower()
     if kind == "hash":
         return HashEmbedder()
     if kind == "fastembed":
         try:
-            return FastEmbedEmbedder(cfg.embed_model)
+            return FastEmbedEmbedder(cfg.embed_model, local_files_only=local_files_only)
         except HivemindError as e:
-            if os.environ.get("HIVEMIND_STRICT_EMBEDDER"):
+            if local_files_only or os.environ.get("HIVEMIND_STRICT_EMBEDDER"):
                 raise
             # Keep memory usable; sync re-embeds automatically once fastembed is back. `doctor` flags this.
             print(f"hivemind: {e}; falling back to the offline hash embedder.", file=sys.stderr)

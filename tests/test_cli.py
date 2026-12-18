@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-P = "agentscope"
+P = "sample-project"
 
 
 def cli(home, *args, stdin=None, env_extra=None):
@@ -21,7 +21,7 @@ def test_init_add_search_context(tmp_path):
     r = cli(home, "init")
     assert r.returncode == 0, r.stderr
     assert (home / "hivemind.toml").exists() and (home / "AGENTS.md").exists()
-    r = cli(home, "add", "gotcha", "Never run migrations on prod from a laptop", "--project", "agentscope",
+    r = cli(home, "add", "gotcha", "Never run migrations on prod from a laptop", "--project", "sample-project",
             "--body", "Use the deploy job.", "--evidence", "incident 2026-09-30")
     assert json.loads(r.stdout)["status"] == "written"
     r = cli(home, "search", "migrations prod laptop", "--json")
@@ -31,15 +31,15 @@ def test_init_add_search_context(tmp_path):
 
 
 def test_session_start_hook_outputs_additional_context(home, tmp_path):
-    cli(home, "add", "decision", "Reviewer is a Sonnet subagent", "--project", "agentscope")
-    repo = tmp_path / "code" / "agentscope"  # mapped to agentscope in conftest
+    cli(home, "add", "decision", "Reviewer is a Sonnet subagent", "--project", "sample-project")
+    repo = tmp_path / "code" / "sample-project"  # mapped to sample-project in conftest
     payload = json.dumps({"session_id": "s1", "cwd": str(repo / "src"), "hook_event_name": "SessionStart",
                           "source": "startup"})
     r = cli(home, "context", "--hook", stdin=payload, env_extra={"HIVEMIND_AGENT": "claude-primary"})
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)["hookSpecificOutput"]
     assert out["hookEventName"] == "SessionStart"
-    assert "project: agentscope" in out["additionalContext"] and "for: claude-primary" in out["additionalContext"]
+    assert "project: sample-project" in out["additionalContext"] and "for: claude-primary" in out["additionalContext"]
     assert len(out["additionalContext"]) <= 9500
 
 
@@ -91,7 +91,7 @@ def test_handoff_cli_flow_and_digest(home):
     r = cli(home, "--agent", "codex", "handoff", "update", hid, "completed", "--note", "doctor all green")
     assert json.loads(r.stdout)["status"] == "completed"
     d = json.loads(cli(home, "digest", "--json").stdout)
-    assert d["rows"] and d["rows"][0]["properties"]["Project"] == "Agent operations"
+    assert d["rows"] and d["rows"][0]["properties"]["Project"] == "Sample project"
 
 
 def test_doctor_runs(home):
@@ -133,7 +133,40 @@ def test_serve_headless_pythonw_does_not_crash(tmp_path, monkeypatch):
     assert captured["kwargs"]["access_log"] is False
 
 
-# ---------------------------------------------------------------- split tokens: main (Muse) vs connector
+def test_remote_default_read_only_does_not_consume_inbox_on_startup(tmp_path, monkeypatch):
+    import uvicorn
+    from hivemind.cli import build_parser, cmd_serve
+
+    home = tmp_path / 'hm'
+    inbox = home / 'handoffs' / 'inbox'
+    inbox.mkdir(parents=True)
+    note = inbox / 'plan.md'
+    note.write_text('# Synthetic handoff\n\nDo work.', encoding='utf-8')
+    (home / 'hivemind.toml').write_text('[retrieval]\nembedder = "hash"\n', encoding='utf-8')
+    monkeypatch.setenv('HIVEMIND_TOKEN', 'test-token-abcdefghijklmnop')
+    monkeypatch.setattr(uvicorn, 'run', lambda *args, **kwargs: None)
+    cmd_serve(build_parser().parse_args(['--home', str(home), 'serve', '--http', '--path-token']))
+    assert note.exists()
+
+
+def test_path_token_rotation_does_not_print_token(tmp_path, monkeypatch, capsys):
+    import uvicorn
+    from hivemind import secrets
+    from hivemind.cli import build_parser, cmd_serve
+
+    home = tmp_path / 'hm'
+    home.mkdir()
+    (home / 'hivemind.toml').write_text('[retrieval]\nembedder = "hash"\n', encoding='utf-8')
+    values = iter(['first-private-token', 'rotated-private-token', 'rotated-private-token'])
+    monkeypatch.setattr(secrets, 'get_remote_token', lambda home: (next(values), 'test'))
+    monkeypatch.setattr(uvicorn, 'run', lambda *args, **kwargs: None)
+    cmd_serve(build_parser().parse_args(['--home', str(home), 'serve', '--http', '--path-token']))
+    output = capsys.readouterr().err
+    assert '/mcp/<token>' in output
+    assert 'first-private-token' not in output and 'rotated-private-token' not in output
+
+
+# ---------------------------------------------------------------- split tokens: main (main client) vs connector
 MAIN_TOKEN = "main-token-TESTVALUE-0123456789"
 REMOTE_TOKEN = "remote-token-TESTVALUE-abcdefghij"
 
@@ -180,13 +213,119 @@ def test_get_remote_token_prefers_remote_and_falls_back_to_http(home, monkeypatc
     assert get_remote_token(home) == (REMOTE_TOKEN, "file")
     monkeypatch.setenv("HIVEMIND_REMOTE_TOKEN", "env-remote-token-0123456789")
     assert get_remote_token(home) == ("env-remote-token-0123456789", "env:HIVEMIND_REMOTE_TOKEN")
+    assert (home / 'remote-token-source').read_text().strip() == 'file'
+    monkeypatch.delenv("HIVEMIND_REMOTE_TOKEN")
+    assert get_remote_token(home) == (None, 'unavailable:remote-token')
+
+
+def test_remote_token_keychain_failure_never_revives_shared_or_stale_file(home, monkeypatch):
+    from hivemind import secrets
+    class Keyring:
+        failed = False
+        values = {}
+        def set_password(self, service, name, value):
+            self.values[name] = value
+        def get_password(self, service, name):
+            if self.failed:
+                raise RuntimeError('backend offline')
+            return self.values.get(name)
+    kr = Keyring()
+    monkeypatch.setattr(secrets, '_keyring', lambda: kr)
+    secrets.set_secret('http-token', MAIN_TOKEN, home, backend='file')
+    secrets.set_secret('remote-token', 'stale-file-token', home, backend='file')
+    secrets.set_secret('remote-token', REMOTE_TOKEN, home, backend='keychain')
+    assert secrets.get_remote_token(home) == (REMOTE_TOKEN, 'keychain')
+    kr.failed = True
+    assert secrets.get_remote_token(home) == (None, 'unavailable:remote-token')
+    monkeypatch.setattr(secrets, '_keyring', lambda: None)
+    assert secrets.get_remote_token(home) == (None, 'unavailable:remote-token')
+
+
+def test_http_token_backend_and_environment_retirement_fail_closed(home, monkeypatch):
+    from hivemind import secrets
+    class Keyring:
+        failed = False
+        values = {}
+        def set_password(self, service, name, value):
+            self.values[name] = value
+        def get_password(self, service, name):
+            if self.failed:
+                raise RuntimeError('offline')
+            return self.values.get(name)
+    kr = Keyring()
+    monkeypatch.setattr(secrets, '_keyring', lambda: kr)
+    secrets.set_secret('http-token', 'stale-file-token', home, backend='file')
+    secrets.set_secret('http-token', MAIN_TOKEN, home, backend='keychain')
+    assert secrets.get_secret('http-token', home) == MAIN_TOKEN
+    kr.failed = True
+    assert secrets.get_secret('http-token', home) is None
+    monkeypatch.setenv('HIVEMIND_TOKEN', 'environment-token')
+    assert secrets.get_secret('http-token', home) == 'environment-token'
+    assert (home / 'http-token-source').read_text().strip() == 'keychain'
+    monkeypatch.delenv('HIVEMIND_TOKEN')
+    kr.failed = False
+    assert secrets.get_secret('http-token', home) is None
+
+
+@pytest.mark.parametrize('name', ['remote-token', 'http-token'])
+def test_failed_backend_switch_does_not_reactivate_previous_secret(home, monkeypatch, name):
+    from hivemind import secrets
+    secrets.set_secret(name, 'old-file-token', home, backend='file')
+    class BrokenKeyring:
+        def set_password(self, *args):
+            raise RuntimeError('write failure')
+        def get_password(self, *args):
+            return 'old-keychain-token'
+    monkeypatch.setattr(secrets, '_keyring', lambda: BrokenKeyring())
+    with pytest.raises(RuntimeError):
+        secrets.set_secret(name, 'new-token', home, backend='keychain')
+    assert (home / f'{name}-source').read_text().strip() == 'pending'
+    if name == 'remote-token':
+        assert secrets.get_remote_token(home) == (None, 'unavailable:remote-token')
+    else:
+        assert secrets.get_secret(name, home) is None
+
+
+def test_remote_rotation_refuses_environment_override(home, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from hivemind.cli import cmd_remote
+    monkeypatch.setenv('HIVEMIND_REMOTE_TOKEN', REMOTE_TOKEN)
+    with pytest.raises(SystemExit, match='overrides'):
+        cmd_remote(SimpleNamespace(home=str(home), rcmd='setup', rotate=True))
+    assert not (home / 'secrets' / 'remote-token').exists()
+    assert capsys.readouterr().out == ''
+
+
+def test_bearer_cli_provider_latches_environment_override(home, monkeypatch):
+    import anyio
+    import httpx
+    import uvicorn
+    from hivemind import server
+    from hivemind.cli import build_parser, cmd_serve
+    from hivemind.secrets import set_secret
+    set_secret('http-token', MAIN_TOKEN, home, backend='file')
+    monkeypatch.setenv('HIVEMIND_TOKEN', 'env-token-value')
+    clock = [0.0]
+    monkeypatch.setattr(server, '_monotonic', lambda: clock[0])
+    captured = {}
+    monkeypatch.setattr(uvicorn, 'run', lambda app, **kwargs: captured.setdefault('app', app))
+    cmd_serve(build_parser().parse_args(['--home', str(home), 'serve', '--http', '--read-only']))
+    assert (home / 'http-token-source').read_text().strip() == 'file'
+    assert (home / 'http-token-env-retired').exists()
+    monkeypatch.delenv('HIVEMIND_TOKEN')
+    clock[0] = 6.0
+    async def request():
+        transport = httpx.ASGITransport(app=captured['app'])
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            return await client.post('/mcp', headers={'Authorization': 'Bearer ' + MAIN_TOKEN}, json={})
+    assert anyio.run(request).status_code == 401
 
 
 def test_remote_rotate_writes_only_remote_token(home):
     from hivemind.secrets import set_secret
 
     set_secret("http-token", MAIN_TOKEN, home, backend="file")
-    # before rotating, the connector shares Muse's token and the output says so
+    # before rotating, the connector shares main client’s token and the output says so
     r = cli(home, "remote", "setup")
     out = json.loads(r.stdout)
     assert out["token_source"] == "fallback:http-token" and "--rotate" in out["note"]
@@ -231,7 +370,7 @@ def test_connector_server_ignores_main_token_once_split(home, monkeypatch):
             return (await c.post(path, json={})).status_code
 
     import anyio
-    assert anyio.run(post, f"/mcp/{MAIN_TOKEN}") == 401  # Muse's token does not open the connector
+    assert anyio.run(post, f"/mcp/{MAIN_TOKEN}") == 401  # main client’s token does not open the connector
     assert anyio.run(post, "/mcp/not-the-token") == 401
 
 
@@ -318,7 +457,7 @@ def test_token_copy_uses_clipboard_and_never_prints_the_token(home, monkeypatch,
     set_secret("remote-token", REMOTE_TOKEN, home, backend="file")
     copied = []
     monkeypatch.setattr(cli, "_copy_to_clipboard", copied.append)
-    monkeypatch.setattr(cli, "_tailscale", lambda: (None, "box.example.com"))
+    monkeypatch.setattr(cli, "_tailscale", lambda: (None, "box.example.ts.net"))
 
     main(["--home", str(home), "token", "copy", "main"])
     out = capsys.readouterr()
@@ -328,7 +467,7 @@ def test_token_copy_uses_clipboard_and_never_prints_the_token(home, monkeypatch,
 
     main(["--home", str(home), "token", "copy", "connector"])
     out = capsys.readouterr()
-    assert copied[-1] == f"https://box.example.com/mcp/{REMOTE_TOKEN}"
+    assert copied[-1] == f"https://box.example.ts.net/mcp/{REMOTE_TOKEN}"
     assert json.loads(out.out) == {"copied": "connector", "source": "file"}
     assert REMOTE_TOKEN not in out.out + out.err
 

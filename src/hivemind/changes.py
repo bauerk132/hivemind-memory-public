@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -66,7 +67,10 @@ def day_changes(hm, d: date, project: str | None = None) -> dict[str, dict]:
         transitions = [h for h in (m.get("history") or []) if lo <= (h.get("at") or "") < hi]
         revisions = [e for e in revision_events(m) if lo <= e["at"] < hi]
         successor = hm.index.doc(m["superseded_by"]) if m.get("superseded_by") else None
-        superseded_today = bool(successor and lo <= (successor["created"] or "") < hi)
+        review_at = m.get("review_superseded_at")
+        review_by = m.get("review_superseded_by")
+        reviewed = isinstance(review_at, str) and isinstance(review_by, str) and bool(review_at and review_by)
+        superseded_today = bool(successor and lo <= (review_at if reviewed else successor["created"] or "") < hi)
         if not (created_today or updated_today or transitions or revisions or superseded_today):
             continue
         b = out.setdefault(r["project"], _empty())
@@ -92,7 +96,7 @@ def day_changes(hm, d: date, project: str | None = None) -> dict[str, dict]:
                     b["summary_diffs"].append({**item, "previous_id": old_id, "diff": "\n".join(diff[:80]),
                                                "truncated": len(diff) > 80})
             if superseded_today and r["status"] == "superseded":
-                b["superseded"].append({**item, "agent": hm.cfg.agent_label(successor["agent"]),
+                b["superseded"].append({**item, "agent": hm.cfg.agent_label(review_by if reviewed else successor["agent"]),
                                         "by_id": m["superseded_by"], "by_title": title_of(m["superseded_by"])})
         else:
             item["to"] = hm.cfg.agent_label(r["to_agent"]) if r["to_agent"] not in (None, "any") else "Unassigned"
@@ -156,3 +160,25 @@ def render(ch: dict, heading: str | None = None, level: int = 3) -> str:
     if len(lines) == (1 if heading else 0):
         lines.append("- No memory changes.")
     return "\n".join(lines)
+
+def session_events(meta: dict, doc_id: str) -> list[dict] | None:
+    """Validate prospective immutable events; None means legacy history."""
+    events = meta.get('session_events')
+    if events is None:
+        return None
+    if not isinstance(events, list):
+        raise ValueError('invalid session history')
+    seen = set()
+    versions = set()
+    for event in events:
+        if (not isinstance(event, dict) or type(event.get('version')) is not int
+                or event['version'] < 1 or (type(meta.get('version')) is int and event['version'] > meta['version'])
+                or not isinstance(event.get('id'), str)
+                or not re.fullmatch(re.escape(f"{doc_id}:{event['version']}") + r'(?::[0-9a-f]{32})?', event['id'])
+                or event['version'] in versions
+                or not all(isinstance(event.get(k), str) and event[k] for k in ('at', 'by', 'action'))
+                or event['id'] in seen):
+            raise ValueError('invalid session history')
+        seen.add(event['id'])
+        versions.add(event['version'])
+    return events

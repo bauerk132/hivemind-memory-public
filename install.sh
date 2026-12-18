@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hivemind installer for macOS and Linux. Safe to re-run (updates the app, keeps your data and config).
+# Hivemind installer for macOS and Linux. Before upgrading, stop writers and jobs and back up the store and feedback database.
 #   bash install.sh                 # app + local model + client configs + rules + nightly job
 #   bash install.sh --remote        # also keep the read-only ChatGPT-web server running
 #   bash install.sh --no-schedule   # skip the nightly job
@@ -55,7 +55,8 @@ if [ "$SCHEDULE" = 1 ]; then
   "$HM" schedule install --time "$TIME" $REMOTE >/dev/null || echo "  (scheduler warning: run '$HM schedule show')"
 fi
 
-echo "→ Candidate backup targets (nightly backup is disabled in fresh configurations):"; "$HM" backup --list | sed 's/^/   /'
+echo "→ Backup targets:"; "$HM" backup --list | sed 's/^/   /'
+echo "Fresh installs disable nightly backup and email; configure destinations and enable them explicitly. Manual backup still writes to listed targets."
 "$HM" doctor || true
 cat <<NEXT
 
@@ -64,9 +65,9 @@ Hivemind is installed.
   Data:     $DATA
   Configs:  $APP/clients   (merge the OpenCode / Codex / Antigravity / Claude Desktop files; see README)
 
-Optional setup: configure ~/.hivemind/hivemind.toml (backup and email are disabled in fresh configurations).
-  1. Notion export:   $HM secrets set notion-token     (set [notion] handoff_log in config first)
-  2. Recap email:     $HM secrets set gmail-app-password   (enable [email] and set from in config first)
+Remaining one-time steps:
+  1. Notion export:   $HM secrets set notion-token     (paste the integration secret; stored in Keychain)
+  2. Recap email:     $HM secrets set gmail-app-password   (Google app password; then: $HM recap --send)
   3. Try it now:      $HM nightly --dry-run
   4. ChatGPT web:     $HM remote setup                 (then follow the printed steps)
 NEXT

@@ -11,6 +11,7 @@ from .errors import ConflictError, HivemindError, PermissionDenied
 from .journal import intend, write_transaction
 from .store import Doc, parse_markdown, read_doc, render_markdown, write_doc
 from .util import new_id, norm_project, now_iso, truncate
+from .outbound import models_allowed, scrub
 
 SCRIBE_SYS = "You compress agent session episodes into terse, factual bullets. Keep ids, commits, file paths, test counts."
 PLANNER_SYS = (
@@ -35,6 +36,8 @@ def consolidate(hm, project: str, agent: str | None = None, max_docs: int = 60) 
     if not hm.llm.enabled:
         raise HivemindError("Consolidation needs [llm] enabled = true and ANTHROPIC_API_KEY.")
     project = norm_project(project)
+    if not models_allowed(hm.cfg, project):
+        raise HivemindError('Project policy prohibits external models')
     agent = hm._agent(agent)
     rows = hm.index.docs("kind='memory' AND status='active' AND project=?", (project,), limit=max_docs)
     if not rows:
@@ -59,26 +62,26 @@ def consolidate(hm, project: str, agent: str | None = None, max_docs: int = 60) 
         snapshots[r["id"]] = {"version": source.version, "hash": raw_hash}
     summary_ids = sorted(r["id"] for r in summary_rows)
     corpus = "\n\n".join(f"### {r['id']} [{r['type']}] {r['title']} ({r['agent']}, {r['updated'][:10]})\n"
-                         f"{truncate(bodies[r['id']], 1200)}" for r in rows)
+                         f"{truncate(scrub(bodies[r['id']]), 1200)}" for r in rows)
     episodes = [r for r in rows if r["type"] == "episode"]
     digest = ""
     if episodes:
-        ep_text = "\n\n".join(f"{r['id']}: {r['title']}\n{truncate(bodies[r['id']], 1500)}" for r in episodes)
-        digest = hm.llm.complete("scribe", SCRIBE_SYS, f"Compress these episodes:\n\n{ep_text}", max_tokens=1500)
+        ep_text = "\n\n".join(f"{r['id']}: {scrub(r['title'])}\n{truncate(scrub(bodies[r['id']]), 1500)}" for r in episodes)
+        digest = hm.llm.complete("scribe", SCRIBE_SYS, f"Compress these episodes:\n\n{ep_text}", max_tokens=1500, project=project)
 
     prompt = (f"Project: {project}\n\n<memories>\n{corpus}\n</memories>\n\n<episode_digest model=\"scribe\">\n{digest}\n"
               f"</episode_digest>\n\nReturn JSON exactly like: {PLAN_SCHEMA}")
-    plan = hm.llm.json("planner", PLANNER_SYS, prompt, max_tokens=6000)
+    plan = hm.llm.json("planner", PLANNER_SYS, prompt, max_tokens=6000, project=project)
     def review_of(p: dict) -> dict:
         return hm.llm.json("advisor", ADVISOR_SYS, f"<memories>\n{corpus}\n</memories>\n\n<proposed_plan>\n"
                            f"{json.dumps(p, indent=2)}\n</proposed_plan>\n\nReturn JSON exactly like: {REVIEW_SCHEMA}",
-                           max_tokens=2000)
+                           max_tokens=2000, project=project)
 
     review = review_of(plan)
     rounds = 1
     if review.get("verdict") == "revise":
         plan = hm.llm.json("planner", PLANNER_SYS, prompt + "\n\nThe advisor requires these fixes:\n"
-                           + json.dumps(review.get("must_fix") or review.get("issues"), indent=2), max_tokens=6000)
+                           + json.dumps(review.get("must_fix") or review.get("issues"), indent=2), max_tokens=6000, project=project)
         review = review_of(plan)
         rounds = 2
 
@@ -215,6 +218,7 @@ def _apply_locked(hm, path, proposal_id, agent, force):
             old = hm._read(item["id"])
             old.meta.update(status="superseded", superseded_by=summary["id"], updated=now_iso(),
                             version=old.version + 1, superseded_reason=truncate(item.get("reason", ""), 200))
+            hm._session_event(old.meta, agent, "superseded", item.get("reason", ""), f"Superseded by {summary['id']}")
             hm._save_meta_only(old)
             retired.append(old.id)
     doc.meta.update(status="applied", applied_by=agent, applied=now_iso())

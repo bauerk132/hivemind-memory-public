@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 import numpy as np
 
 from .util import norm_project, parse_iso, truncate
+from .errors import ConflictError
+from .outbound import models_allowed, scrub
 
 _STOP = set(
     "a an the and or of to in on for with is are was were be been by at as it this that from how what why "
@@ -76,17 +78,33 @@ def _recency(row, half_life: dict, now: datetime) -> float:
     return 0.5 ** (age_days / hl)
 
 
+def _passage(text, query, limit):
+    terms = query_terms(query)
+    match = next((m for m in re.finditer(r"[A-Za-z0-9_]+", text)
+                  if any(m.group(0).lower()[:5] == term[:5] for term in terms)), None)
+    if match is None:
+        return truncate(text, limit), "best-chunk fallback"
+    start = max(0, match.start() - max(0, limit // 3))
+    return text[start:start + limit], "lexical match"
+
+
 def hybrid_search(hm, query: str, *, project=None, include_global=True, types=None, kinds=None, tags=None,
                   agent=None, statuses=None, include_superseded=False, k=None, exclude_ids=(), rerank=None,
                   snippet_chars: int = 700) -> list[dict]:
     cfg, index = hm.cfg, hm.index
+    generation = index.generation() if hasattr(index, "generation") else None
+    def checked(results):
+        if generation is not None and index.generation() != generation:
+            raise ConflictError("Search index changed during retrieval; retry the search.")
+        return results
     k = int(k or cfg.top_k)
     where, params = build_filter(project=project, include_global=include_global, types=types, kinds=kinds,
                                  tags=tags, agent=agent, statuses=statuses,
                                  include_superseded=include_superseded, exclude_ids=tuple(exclude_ids))
     queries = [query]
-    if hm.llm.enabled and cfg.features.get("query_expansion"):
-        queries += hm.llm.expand(query)[:3]
+    permitted = models_allowed(cfg, project) and (not include_global or models_allowed(cfg, '_global'))
+    if hm.llm.enabled and cfg.features.get("query_expansion") and permitted:
+        queries += hm.llm.expand(query, project=project)[:3]
 
     floor = cfg.min_similarity if cfg.min_similarity is not None else getattr(hm.embedder, "min_similarity", 0.2)
     fused: dict[int, float] = {}
@@ -96,14 +114,16 @@ def hybrid_search(hm, query: str, *, project=None, include_global=True, types=No
     allowed = index.allowed_doc_ids(where, params) if len(ids) else set()
     mask = np.array([d in allowed for d in doc_ids], dtype=bool) if len(ids) else np.zeros(0, dtype=bool)
 
-    for q in queries:
+    for query_index, q in enumerate(queries):
         # lexical leg
         match = fts_query(q)
         if match:
             for rank, (cid, did, _score) in enumerate(index.fts(match, where, params, limit=50)):
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (cfg.rrf_k + rank + 1)
                 chunk_doc[cid] = did
-                signals.setdefault(cid, {}).setdefault("bm25_rank", rank + 1)
+                sig = signals.setdefault(cid, {})
+                if "bm25_rank" not in sig:
+                    sig.update(bm25_rank=rank + 1, bm25_query_index=query_index)
         # semantic leg
         if mask.any():
             qv = hm.embedder.embed([q], kind="query")[0]
@@ -118,11 +138,12 @@ def hybrid_search(hm, query: str, *, project=None, include_global=True, types=No
                     fused[cid] = fused.get(cid, 0.0) + 1.0 / (cfg.rrf_k + rank + 1)
                     chunk_doc[cid] = doc_ids[j]
                     sig = signals.setdefault(cid, {})
-                    sig.setdefault("vector_rank", rank + 1)
-                    sig["cosine"] = round(float(sims[j]), 3)
+                    if "vector_rank" not in sig:
+                        sig.update(vector_rank=rank + 1, vector_query_index=query_index,
+                                   cosine=round(float(sims[j]), 3))
 
     if not fused:
-        return []
+        return checked([])
 
     # collapse to documents (best chunk wins, other chunks add a little)
     by_doc: dict[str, dict] = {}
@@ -149,7 +170,7 @@ def hybrid_search(hm, query: str, *, project=None, include_global=True, types=No
             if _coverage(terms, text) < need:
                 del by_doc[did]
     if not by_doc:
-        return []
+        return checked([])
     now = datetime.now(timezone.utc)
     target = norm_project(project) if project else None
     scored = []
@@ -191,20 +212,34 @@ def hybrid_search(hm, query: str, *, project=None, include_global=True, types=No
     for score, did, cid, rec in chosen:
         row = rows[did]
         meta = json.loads(row["meta_json"] or "{}")
+        passage, passage_reason = _passage(texts.get(cid, ""), query, snippet_chars)
         results.append({
             "id": did, "kind": row["kind"], "type": row["type"], "project": row["project"], "title": row["title"],
             "status": row["status"], "agent": row["agent"], "to_agent": row["to_agent"],
+            "revision": {"id": did, "version": row["version"], "content_hash": row["content_hash"]},
+            "pin_reason": None,
             "created": row["created"], "updated": row["updated"], "version": row["version"],
             "tags": json.loads(row["tags"] or "[]"), "path": row["path"],
             "score": round(score * 1000, 2), "snippet": truncate(texts.get(cid, ""), snippet_chars),
+            "matched_passage": passage, "passage_reason": passage_reason,
             "signals": {**signals.get(cid, {}), "recency": round(rec, 3)},
             "evidence": meta.get("evidence") or [], "flags": meta.get("flags") or [],
             "related": meta.get("related") or [], "superseded_by": meta.get("superseded_by"),
         })
 
+    checked(results)
     use_rerank = cfg.features.get("rerank") if rerank is None else rerank
-    if use_rerank and hm.llm.enabled and len(results) > 2:
-        order = hm.llm.rerank(query, results)
+    if use_rerank and hm.llm.enabled and len(results) > 2 and permitted and all(models_allowed(cfg, r['project']) for r in results):
+        selected_ids = [r['id'] for r in results]
+        marks = ','.join('?' for _ in selected_ids)
+        counts = {r['doc_id']: r['n'] for r in index.db.execute(
+            f'SELECT doc_id, COUNT(*) AS n FROM chunks WHERE doc_id IN ({marks}) GROUP BY doc_id', selected_ids)}
+        # Scrub before any truncation. A secret may straddle a chunk boundary,
+        # so multi-chunk documents send only their title for reranking.
+        outgoing = [{"title": r["title"], "snippet": "" if counts.get(r["id"], 0) != 1 else
+                     truncate(scrub(texts.get(by_doc[r["id"]]["best"], "")), snippet_chars)}
+                    for r in results]
+        order = hm.llm.rerank(scrub(query), outgoing, project=project)
         if order:
             results = [results[i] for i in order if 0 <= i < len(results)] + [
                 r for i, r in enumerate(results) if i not in set(order)

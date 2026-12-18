@@ -2,11 +2,11 @@ import pytest
 
 from hivemind.errors import ConflictError, HivemindError, PermissionDenied
 
-P = "agentscope"
+P = "sample-project"
 
 
 def _h(hm, **kw):
-    base = dict(title="Finish AGS-005", project=P, to_agent="claude", from_agent="codex",
+    base = dict(title="Finish TASK-005", project=P, to_agent="claude", from_agent="codex",
                 goal="Auth tests green", done="Wrote fixtures", stopped_at="tests/auth/test_login.py::test_expired",
                 next_step="Fix token expiry check in auth/session.py", acceptance="pytest tests/auth passes")
     base.update(kw)
@@ -95,3 +95,15 @@ def test_ownership_on_update(hm):
         hm.update_memory(w["id"], expected_version=3, agent="opencode", status="archived")
     assert hm.update_memory(w["id"], expected_version=3, agent="codex", status="archived")["version"] == 4
     assert w["id"] not in [h["id"] for h in hm.search("port", project=P)]
+
+
+def test_only_owner_override_for_other_claimant(hm):
+    h = _h(hm)
+    hm.transition_handoff(h["id"], status="working", agent="claude-primary")
+    with pytest.raises(PermissionDenied):
+        hm.transition_handoff(h["id"], status="canceled", agent="codex")
+    hm.cfg.strict_agents = False
+    with pytest.raises(PermissionDenied):
+        hm.transition_handoff(h["id"], status="canceled", agent="unrecognized-human")
+    assert hm.get(h["id"])["meta"]["status"] == "working"
+    assert hm.transition_handoff(h["id"], status="canceled", agent="owner")["status"] == "canceled"

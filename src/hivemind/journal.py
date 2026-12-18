@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import logging
+import sqlite3
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from .errors import ConflictError
 from .store import atomic_write
+from .pathio import io_path, display_path
 
 
 def _hash(data: bytes) -> str:
@@ -27,15 +29,15 @@ def _hash(data: bytes) -> str:
 
 def _read(path: Path) -> bytes | None:
     try:
-        return path.read_bytes()
+        return io_path(path).read_bytes()
     except FileNotFoundError:
         return None
 
 
 def _checked_path(cfg, path: Path) -> Path:
-    target = path.resolve()
+    target = display_path(io_path(path).resolve())
     roots = (cfg.memory_dir, cfg.handoff_dir, cfg.proposals_dir, cfg.home / ".trash")
-    if path.is_symlink() or not any(target.is_relative_to(root.resolve()) for root in roots):
+    if io_path(path).is_symlink() or not any(target.is_relative_to(display_path(io_path(root).resolve())) for root in roots):
         raise ConflictError(f"Journal path outside store: {target}")
     return target
 
@@ -109,36 +111,48 @@ def _before(item):
 
 
 def _restore(cfg, files):
-    conflicts = []
+    # Check every file before undoing any: a known manual edit in one member
+    # must not cause partial rollback of the other members.
+    pending, conflicts = [], []
     for item in reversed(files):
         if "after_hash" not in item and not item.get("after_missing"):
-            continue  # An enlisted file that the operation never attempted to write.
+            continue
         path = _checked_path(cfg, Path(item["path"]))
         current, before = _read(path), _before(item)
+        matches = (current is None if item.get("after_missing")
+                   else current is not None and _hash(current) == item["after_hash"])
         if current == before:
             continue
-        matches = (
-            current is None
-            if item.get("after_missing")
-            else current is not None and _hash(current) == item["after_hash"]
-        )
         if not matches:
             conflicts.append(str(path))
-        elif before is None:
-            path.unlink(missing_ok=True)
         else:
-            atomic_write(path, before.decode("utf-8"))
+            pending.append((item, path, before))
     if conflicts:
         raise ConflictError(
             "Manual recovery required. Files changed after an interrupted write: " + ", ".join(conflicts)
         )
+    for item, path, before in pending:
+        # Editors do not take our SQLite lock. Recheck each member just before
+        # changing it; keep the journal if a concurrent edit is observed.
+        path = _checked_path(cfg, path)
+        current = _read(path)
+        if current == before:
+            continue
+        matches = (current is None if item.get("after_missing")
+                   else current is not None and _hash(current) == item["after_hash"])
+        if not matches:
+            raise ConflictError("Manual recovery required. Files changed after an interrupted write: " + str(path))
+        if before is None:
+            io_path(path).unlink(missing_ok=True)
+        else:
+            atomic_write(path, before.decode("utf-8"))
 
 
 def recover(cfg, index):
     """Caller holds BEGIN IMMEDIATE. Leave conflicting journals for manual recovery."""
     if _active.get() is not None and _active.get().hm.index is index:
         return
-    for path in (cfg.db_path.parent / ".write-journal").glob("*.json"):
+    for path in io_path(cfg.db_path.parent / ".write-journal").glob("*.json"):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -164,24 +178,28 @@ def write_transaction(hm, paths):
             token = _active.set(journal)
             try:
                 yield
-                if journal.path.exists():
+                if io_path(journal.path).exists():
                     hm.index.set_meta("last_committed_write", journal.id)
             except BaseException:
                 _restore(hm.cfg, list(journal.files.values()))
-                journal.path.unlink(missing_ok=True)
+                io_path(journal.path).unlink(missing_ok=True)
                 raise
             finally:
                 _active.reset(token)
     except BaseException:
         # COMMIT itself can fail after the body has exited. Reacquire the
         # writer lock and consult the durable marker before touching files.
-        if journal.path.exists():
+        if io_path(journal.path).exists():
             with hm.index.transaction():
                 recover(hm.cfg, hm.index)
         raise
     try:
-        journal.path.unlink(missing_ok=True)
-    except OSError:
+        # Recovery reads and removes journals while holding the SQLite writer
+        # lock. Cleanup must hold the same lock: on Windows an overlapping
+        # delete can otherwise make a reader see PermissionError.
+        with hm.index.transaction():
+            io_path(journal.path).unlink(missing_ok=True)
+    except (OSError, sqlite3.Error):
         logging.getLogger(__name__).warning(
             "Committed write journal cleanup failed: %s", journal.path, exc_info=True
         )

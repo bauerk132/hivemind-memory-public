@@ -40,7 +40,7 @@ query_expansion = false        # Haiku adds 2-3 paraphrases to the query
 
 # ---------------------------------------------------------------- agents
 # Family ids; suffixes are allowed (claude-primary, claude-secondary, claude-desktop, chatgpt-desktop, adk:<app>).
-# label = the value used for "Assistant / Account" / "Next owner" in the Notion Nightly Handoff Log.
+# label = the value used for assistant and owner fields in the configured Notion destination.
 [agents.claude]
 label = "Claude"
 [agents.chatgpt]
@@ -54,40 +54,36 @@ label = "Antigravity"
 [agents.owner]
 label = "the operator"
 [agents.adk]
-label = "ADK"   # not an option in the Notion log yet: add it there, or change this label
+label = "ADK"   # configure a matching option in your destination if needed
 
 # ---------------------------------------------------------------- projects
-# maintainer = the ONLY agent that may write the project's `summary` (the operator decides; empty = the operator only).
+# maintainer = the ONLY agent that may write the project's `summary` (operator configures; empty = operator only).
 #   The nightly job asks the maintainer to refresh the summary (see [nightly.maintainer_commands]).
 # paths = folders that map to this project (Claude Code hook infers the project from cwd).
 # names = folder names that map to this project wherever the repo lives (fallback when paths don't match).
-[projects.example]
-maintainer = ""
-paths = []
-names = ["example"]
+# Add project tables here when needed.
 
 [notion]
-# handoff_log = "collection://<your-data-source-id>"
+handoff_log = ""   # opt in by configuring a Notion data source
 default_project = "Other"
 # token: `hivemind secrets set notion-token` (OS keychain). Never put it in this file.
 
 # ---------------------------------------------------------------- nightly job
 # `hivemind schedule install` runs `hivemind nightly` daily on this laptop:
-# sync → configured summary maintainers → optional backup, Notion report, and recap email.
-# Backup and email require enabled = true below; Notion requires a data-source ID and token.
+# sync → summary maintainer → backup → Notion report row (🐝, via the API) → recap email ([email] below).
 # Nothing here uses Notion AI credits.
 [nightly]
 time = "03:30"              # laptop local time; late-night sessions count toward the right day
 report_after_hour = 20      # manual runs after 8 PM report today; earlier runs report yesterday
 rows = "fill-gaps"          # fill-gaps: also add rows for agents that didn't log their own | all | none
-report_project = "Agent operations"
+report_project = "Other"
 report_assistant = ""       # blank = leave "Assistant / Account" empty on the report row
 maintainer_timeout = 1800   # seconds
 
 [nightly.maintainer_commands]
 # The maintainer instructions are piped in on stdin (or put "{prompt}" in an argument instead).
 # Use a full path if the scheduler can't find the binary.
-# Add your own approved maintainer command here.
+# Configure commands only for explicitly assigned maintainers.
 
 # ---------------------------------------------------------------- backups (memories are kept forever)
 [backup]
@@ -108,12 +104,9 @@ from = ""
 to = ""
 smtp_host = "smtp.gmail.com"
 smtp_port = 587
-writer = "claude"           # writes the 2–5 line "Short version": claude (Haiku) | codex | opencode | none
+writer = "none"           # writes the 2–5 line "Short version": claude (Haiku) | codex | opencode | none
 writer_timeout = 180        # seconds; if the writer fails, the email still goes out without the short version
 skip_quiet_days = false     # true = no email when nothing happened and nothing needs you
-
-[email.writer_env.claude]
-# Set CLAUDE_CONFIG_DIR only if you use a separate account.
 
 # [email.writer_commands]   # override a built-in writer; the instructions + data arrive on stdin
 # claude = ["claude", "-p", "--model", "haiku", "--strict-mcp-config", "Follow the instructions on stdin."]
@@ -131,7 +124,7 @@ read_only = true
 # ---------------------------------------------------------------- read-only sources
 # Indexed for search, never written. Repo handoff files stay the source of truth.
 # [[sources]]
-# name = "agentscope-handoffs"
-# path = "~/code/agentscope/docs/coordination/handoffs"
-# project = "agentscope"
+# name = "demo-handoffs"
+# path = "~/code/demo/docs/coordination/handoffs"
+# project = "demo"
 # glob = "**/*.md"

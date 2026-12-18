@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .errors import ConflictError
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS docs(
@@ -38,6 +40,7 @@ CREATE TABLE IF NOT EXISTS docs(
 CREATE INDEX IF NOT EXISTS docs_lookup ON docs(kind, project, status);
 CREATE INDEX IF NOT EXISTS docs_dedupe ON docs(dedupe_hash);
 CREATE INDEX IF NOT EXISTS docs_source_key ON docs(source_key);
+CREATE TABLE IF NOT EXISTS doc_index_settings(doc_id TEXT PRIMARY KEY, settings TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chunks(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   doc_id TEXT NOT NULL,
@@ -69,6 +72,8 @@ def _locked(method):
 
 class Index:
     def __init__(self, db_path: Path):
+        from .pathio import io_path
+        db_path = io_path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(db_path), timeout=30, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -137,6 +142,12 @@ class Index:
                 f"INSERT INTO docs({cols}) VALUES ({marks}) ON CONFLICT(id) DO UPDATE SET {updates}",
                 tuple(row.get(c) for c in DOC_COLUMNS),
             )
+            settings = row.get("_index_settings")
+            if settings is None:
+                self.db.execute("DELETE FROM doc_index_settings WHERE doc_id=?", (row["id"],))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO doc_index_settings(doc_id, settings) VALUES (?, ?)",
+                                (row["id"], settings))
             for c in chunks:
                 emb = np.asarray(c["embedding"], dtype=np.float32)
                 cur = self.db.execute(
@@ -163,6 +174,7 @@ class Index:
 
     def _delete_unlocked(self, doc_id: str) -> None:
         self._delete_chunks(doc_id)
+        self.db.execute("DELETE FROM doc_index_settings WHERE doc_id = ?", (doc_id,))
         self.db.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
 
     def delete(self, doc_id: str) -> None:
@@ -183,7 +195,7 @@ class Index:
 
     @_locked
     def path_map(self) -> dict[str, sqlite3.Row]:
-        return {r["path"]: r for r in self.db.execute("SELECT id, path, mtime, content_hash FROM docs")}
+        return {r["path"]: r for r in self.db.execute("SELECT id, path, mtime, content_hash, status FROM docs")}
 
     @_locked
     def find_active(self, column: str, value: str, project: str | None = None,
@@ -196,7 +208,10 @@ class Index:
         if kind is not None:
             sql += " AND kind = ?"
             params.append(kind)
-        return self.db.execute(sql + " ORDER BY updated DESC LIMIT 1", params).fetchone()
+        rows = self.db.execute(sql + " ORDER BY updated DESC LIMIT 2", params).fetchall()
+        if column == "source_key" and len(rows) > 1:
+            raise ConflictError("Multiple records own this scoped key; audit and reconcile them manually.")
+        return rows[0] if rows else None
 
     @_locked
     def chunk_texts(self, chunk_ids: list[int]) -> dict[int, str]:

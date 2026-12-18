@@ -13,6 +13,9 @@ from pathlib import Path
 import yaml
 
 from .util import to_iso
+from .pathio import io_path
+
+PROTECTED_HANDOFF_STATES = frozenset({"submitted", "working", "input-required", "completed", "canceled", "rejected"})
 
 _FM_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\Z", re.S)
 
@@ -39,16 +42,29 @@ def parse_markdown(text: str) -> tuple[dict, str]:
         return {}, text
     if not isinstance(meta, dict):
         return {}, text
-    return _normalize(meta), m.group(2)
+    meta = _normalize(meta)
+    status = meta.get("status")
+    if meta.get("kind") == "handoff" and isinstance(status, str) and status.startswith("v04:"):
+        state = status[4:]
+        if state in PROTECTED_HANDOFF_STATES:
+            meta["status"] = state
+    return meta, m.group(2)
 
 
 def render_markdown(meta: dict, body: str) -> str:
+    meta = dict(meta)
+    protected = (meta.get("kind") == "handoff" and
+                 (meta.get("git") is not None or meta.get("deadline") is not None
+                  or meta.get("recovery_managed")))
+    if protected and meta.get("status") in PROTECTED_HANDOFF_STATES:
+        meta["status"] = "v04:" + meta["status"]
     fm = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True, default_flow_style=None, width=1000)
     return f"---\n{fm}---\n\n{(body or '').strip()}\n"
 
 
 def atomic_write(path: Path, text: str) -> None:
     """Write via temp file + fsync + rename so readers never see a half-written file."""
+    path = io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".md")
     try:
@@ -82,7 +98,7 @@ class Doc:
 
 
 def read_doc(path: Path) -> Doc:
-    meta, body = parse_markdown(path.read_text(encoding="utf-8", errors="replace"))
+    meta, body = parse_markdown(io_path(path).read_text(encoding="utf-8", errors="replace"))
     return Doc(meta, body, path)
 
 

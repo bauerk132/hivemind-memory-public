@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hivemind-memory"
-version = "0.2.6"
+version = "0.4.0"
 description = "Local-first shared memory + handoff board for Claude Code, Claude Desktop, OpenCode, Antigravity, Codex/ChatGPT and Google ADK agents, with hybrid RAG retrieval."
 readme = "README.md"
 requires-python = ">=3.11"

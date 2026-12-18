@@ -9,25 +9,23 @@ sys.path.insert(0, str(ROOT / "src"))
 from hivemind.config import load_config  # noqa: E402
 from hivemind.core import Hivemind  # noqa: E402
 
-NOTION_DATA_SOURCE_ID = "00000000-0000-4000-8000-000000000001"
+NOTION_TEST_ID = "22222222-2222-4222-8222-222222222222"
 
 CONFIG = """
 timezone = "America/New_York"
 [retrieval]
 embedder = "hash"
 sync_interval = 0
-[projects.agentscope]
-notion_project = "Agent operations"
+[projects.sample-project]
+notion_project = "Sample project"
 maintainer = "claude-primary"
 paths = ["{repo}"]
 [projects.demo]
 notion_project = "Other"
-[projects.job-search]
-notion_project = "Job search"
+[projects.other-project]
+notion_project = "Other project"
 [notion]
 handoff_log = "collection://{notion_id}"
-[backup]
-enabled = true
 """
 
 
@@ -63,9 +61,9 @@ def _clean_env(monkeypatch):
 def home(tmp_path, monkeypatch):
     h = tmp_path / "hm"
     h.mkdir()
-    repo = tmp_path / "code" / "agentscope"
+    repo = tmp_path / "code" / "sample-project"
     repo.mkdir(parents=True)
-    (h / "hivemind.toml").write_text(CONFIG.format(repo=repo.as_posix(), notion_id=NOTION_DATA_SOURCE_ID), encoding="utf-8")
+    (h / "hivemind.toml").write_text(CONFIG.format(repo=repo.as_posix(), notion_id=NOTION_TEST_ID), encoding="utf-8")
     monkeypatch.setenv("HIVEMIND_HOME", str(h))
     return h
 

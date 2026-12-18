@@ -22,15 +22,29 @@ import tempfile
 import uuid
 import zipfile
 from dataclasses import replace
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 from .errors import HivemindError
+from .pathio import display_path as _display_path, io_path as _io_path
 from .util import now_iso
 
 EXCLUDE_DIRS = {"index", "models", "secrets", ".trash", "__pycache__"}
 EXCLUDE_FILES = re.compile(r"^(\.tmp-.*|.*\.lock|\.DS_Store)$")
 SNAP_RE = re.compile(r"^hivemind-(\d{4}-\d{2}-\d{2})\.zip$")
+
+
+def _is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction"):
+        return path.is_junction()
+    try:
+        return getattr(path.lstat(), "st_reparse_tag", None) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def host_name() -> str:
@@ -89,40 +103,109 @@ def resolve_targets(cfg, home_dir: Path | None = None, env: dict | None = None) 
 
 
 def _outside_home(home: Path, destination: Path) -> None:
-    root, dest = home.resolve(), destination.resolve()
+    root, dest = _io_path(home).resolve(), _io_path(destination).resolve()
     if dest == root or root in dest.parents:
         raise HivemindError(f"Backup destination must be outside the live home: {destination}")
 
 
 def _files(home: Path):
+    home = _io_path(home)
     def fail_scan(error):
         raise HivemindError(f"Cannot scan backup source: {error}") from error
 
     for dirpath, dirnames, filenames in os.walk(home, onerror=fail_scan, followlinks=False):
         root = Path(dirpath)
         rel_dir = root.relative_to(home)
-        dirnames[:] = [d for d in dirnames if not (root / d).is_symlink()
+        dirnames[:] = [d for d in dirnames if not _is_link(root / d)
                        and not (rel_dir == Path(".") and d.casefold() in EXCLUDE_DIRS)
                        and d != "__pycache__"]
         for f in filenames:
-            if (not (root / f).is_symlink() and not EXCLUDE_FILES.match(f)
+            if (not _is_link(root / f) and not EXCLUDE_FILES.match(f)
                     and not (rel_dir == Path(".") and f == "SNAPSHOT.json")):
                 yield rel_dir / f
 
 
+@contextmanager
+def _backup_barrier(home: Path):
+    """Block managed writers and reject interrupted writes without recovering live data."""
+    db = _io_path(Path(home) / "index" / "hivemind.db")
+    journal = db.parent / ".write-journal"
+    if _is_link(db) or _is_link(db.parent):
+        raise HivemindError("Unsafe backup index path")
+    if _is_link(journal):
+        raise HivemindError("Unsafe backup journal path")
+    connection = None
+    try:
+        try:
+            db_stat = db.stat()
+        except FileNotFoundError:
+            db_stat = None
+        if db_stat is not None and not stat.S_ISREG(db_stat.st_mode):
+            raise HivemindError("Backup index is not a regular file")
+        if db_stat is not None:
+            connection = sqlite3.connect(f"file:{quote(str(db), safe=':')}?mode=rw", uri=True, timeout=30, isolation_level=None)
+            connection.execute("BEGIN IMMEDIATE")
+        try:
+            journal_stat = journal.stat()
+        except FileNotFoundError:
+            journal_stat = None
+        if journal_stat is not None and not stat.S_ISDIR(journal_stat.st_mode):
+            raise HivemindError("Backup journal is not a directory")
+        if journal_stat is not None:
+            with os.scandir(journal) as entries:
+                if any(entry.name.endswith(".json") for entry in entries):
+                    raise HivemindError("Pending write journal; recover the store before backup")
+        yield
+    finally:
+        if connection is not None:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+
+
 def _mirror(home: Path, dest: Path) -> dict:
+    with _backup_barrier(home):
+        return _mirror_locked(home, dest)
+
+
+def _mirror_locked(home: Path, dest: Path) -> dict:
     _outside_home(home, dest)
+    home, dest = _io_path(home), _io_path(dest)
     # Complete the scan before changing or pruning a previously valid mirror.
     files = list(_files(home))
+    if _is_link(dest):
+        raise HivemindError(f"Unsafe mirror destination: {dest}")
+    # Scan the whole old mirror before writes or pruning: stale directory junctions
+    # must not redirect the bottom-up cleanup into another tree.
+    if dest.exists():
+        def fail_existing(error):
+            raise HivemindError(f"Cannot scan backup mirror: {error}") from error
+        for root, dirs, _files_in_dir in os.walk(dest, followlinks=False, onerror=fail_existing):
+            for name in dirs:
+                entry = Path(root) / name
+                if _is_link(entry):
+                    raise HivemindError(f"Unsafe mirror destination: {entry}")
+    # Do not let a pre-existing directory link redirect writes outside the mirror.
+    for rel in files:
+        parent = dest
+        for part in rel.parts[:-1]:
+            parent = parent / part
+            if _is_link(parent):
+                raise HivemindError(f"Unsafe mirror destination: {parent}")
     dest.mkdir(parents=True, exist_ok=True)
     want = set(files)
     copied = 0
     for rel in files:
         src, dst = home / rel, dest / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f".tmp-{dst.name}")
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+        fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix=".tmp-")
+        os.close(fd)
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         copied += 1
     removed = 0
     def fail_scan(error):
@@ -139,9 +222,10 @@ def _mirror(home: Path, dest: Path) -> dict:
 
 
 def _sqlite_copy(db_path: Path, out: Path) -> bool:
-    if db_path.is_symlink() or db_path.parent.is_symlink() or not db_path.exists():
+    db_path, out = _io_path(db_path), _io_path(out)
+    if _is_link(db_path) or _is_link(db_path.parent) or not db_path.exists():
         return False
-    src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    src = sqlite3.connect(f"file:{quote(str(db_path), safe=':')}?mode=ro", uri=True, timeout=30)
     dst = sqlite3.connect(str(out))
     try:
         src.backup(dst)
@@ -152,8 +236,13 @@ def _sqlite_copy(db_path: Path, out: Path) -> bool:
 
 
 def make_snapshot(cfg, out_zip: Path) -> dict:
+    with _backup_barrier(cfg.home):
+        return _make_snapshot_locked(cfg, out_zip)
+
+
+def _make_snapshot_locked(cfg, out_zip: Path) -> dict:
     """Zip of every Markdown/log/config file + a consistent copy of the index. Written atomically."""
-    home = cfg.home
+    home, out_zip = _io_path(cfg.home), _io_path(out_zip)
     _outside_home(home, out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out_zip.parent, prefix=".tmp-", suffix=".zip")
@@ -177,7 +266,7 @@ def make_snapshot(cfg, out_zip: Path) -> dict:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return {"zip": str(out_zip), "files": n, "bytes": out_zip.stat().st_size}
+    return {"zip": str(_display_path(out_zip)), "files": n, "bytes": out_zip.stat().st_size}
 
 
 def _prune(daily_dir: Path, today: date, keep_daily: int) -> list[str]:
@@ -203,10 +292,16 @@ def run_backup(cfg, *, today: date | None = None, targets: list[dict] | None = N
     keep_daily, keep_monthly = int(b.get("keep_daily", 30)), int(b.get("keep_monthly", 0))
     results, built = [], None
     for t in targets:
-        base = Path(t["root"]) / b.get("folder_name", "Hivemind Backups") / host_name()
-        res = {"kind": t["kind"], "path": str(base), "ok": False}
+        base = _io_path(Path(t["root"]) / b.get("folder_name", "Hivemind Backups") / host_name())
+        res = {"kind": t["kind"], "path": str(_display_path(base)), "ok": False}
         try:
             _outside_home(cfg.home, base)
+            # These directories are owned by the backup, unlike cloud-provider
+            # ancestors. Never write or prune through pre-existing directory links.
+            for directory in (base, base / "snapshots", base / "snapshots" / "daily",
+                              base / "snapshots" / "monthly"):
+                if _is_link(directory):
+                    raise HivemindError(f"Unsafe backup destination: {directory}")
             if not t.get("local") or b.get("local_mirror", False):
                 res["mirror"] = _mirror(cfg.home, base / "mirror")
             daily = base / "snapshots" / "daily" / f"hivemind-{today.isoformat()}.zip"
@@ -214,23 +309,41 @@ def run_backup(cfg, *, today: date | None = None, targets: list[dict] | None = N
                 built = make_snapshot(cfg, daily)
             else:  # build once, copy to the other targets
                 daily.parent.mkdir(parents=True, exist_ok=True)
-                tmp = daily.with_name(f".tmp-{daily.name}")
-                shutil.copy2(built["zip"], tmp)
-                os.replace(tmp, daily)
-            res["snapshot"] = str(daily)
+                fd, tmp = tempfile.mkstemp(dir=daily.parent, prefix=".tmp-", suffix=".zip")
+                os.close(fd)
+                try:
+                    shutil.copy2(_io_path(Path(built["zip"])), tmp)
+                    os.replace(tmp, daily)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+            res["snapshot"] = str(_display_path(daily))
             monthly = base / "snapshots" / "monthly" / f"hivemind-{today:%Y-%m}.zip"
             if not monthly.exists():
                 monthly.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(daily, monthly)
-                res["monthly"] = str(monthly)
+                fd, tmp = tempfile.mkstemp(dir=monthly.parent, prefix=".tmp-", suffix=".zip")
+                os.close(fd)
+                try:
+                    shutil.copy2(daily, tmp)
+                    os.replace(tmp, monthly)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                res["monthly"] = str(_display_path(monthly))
             res["pruned"] = _prune(daily.parent, today, keep_daily)
             if keep_monthly > 0:
                 months = sorted(monthly.parent.glob("hivemind-*.zip"))
                 for p in months[:-keep_monthly]:
                     p.unlink()
-            (base / "LAST_BACKUP.json").write_text(json.dumps(
-                {"finished": now_iso(), "date": today.isoformat(), "files": built["files"],
-                 "snapshot": daily.name}, indent=2), encoding="utf-8")
+            fd, tmp = tempfile.mkstemp(dir=base, prefix=".tmp-", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as metadata:
+                    json.dump({"finished": now_iso(), "date": today.isoformat(),
+                               "files": built["files"], "snapshot": daily.name}, metadata, indent=2)
+                os.replace(tmp, base / "LAST_BACKUP.json")
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
             res["ok"] = True
         except Exception as e:  # noqa: BLE001 - one bad target must not stop the others
             res["error"] = f"{type(e).__name__}: {e}"
@@ -283,7 +396,7 @@ def _stage_restore(source: Path, stage: Path) -> None:
             root = Path(root)
             for name in dirs + files:
                 path = root / name
-                if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                if _is_link(path) or not (path.is_file() or path.is_dir()):
                     raise HivemindError(f"Unsafe mirror entry: {path}")
             dirs[:] = [d for d in dirs if not (root == source and d.casefold() in EXCLUDE_DIRS)]
             for name in files:
@@ -297,6 +410,66 @@ def _stage_restore(source: Path, stage: Path) -> None:
         raise HivemindError(f"{source} is neither a snapshot .zip nor a mirror folder.")
 
 
+def _regular_state(path: Path) -> bytes | None:
+    """Read a security or delivery state file without following links."""
+    if _is_link(path) or _is_link(path.parent):
+        raise HivemindError(f"Unsafe restore state: {path}")
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise HivemindError(f"Unsafe restore state: {path}")
+    return path.read_bytes()
+
+
+def _preserve_restore_state(home: Path, stage: Path, populated: bool) -> None:
+    """Keep local authentication state and stop on uncertain delivery history."""
+    for name in ('log/delivery.json', 'log/nightly-state.json', 'log/notion-export.json'):
+        old, restored = _regular_state(home / name), _regular_state(stage / name)
+        if populated and old != restored:
+            raise HivemindError(f"Restore delivery state differs ({name}); reconcile before restoring")
+
+    local_binding = _regular_state(home / 'adk-user.sha256')
+    restored_binding = _regular_state(stage / 'adk-user.sha256')
+    for binding in (local_binding, restored_binding):
+        if binding is not None and not re.fullmatch(rb'[0-9a-f]{64}\s*', binding):
+            raise HivemindError('Invalid ADK identity binding')
+    if local_binding is not None and restored_binding is not None and local_binding.strip() != restored_binding.strip():
+        raise HivemindError('Restore ADK identity conflicts with local binding')
+    if local_binding is not None:
+        (stage / 'adk-user.sha256').write_bytes(local_binding)
+
+    for token in ('http-token', 'remote-token'):
+        for suffix in ('source', 'env-retired'):
+            name = f'{token}-{suffix}'
+            local = _regular_state(home / name)
+            _regular_state(stage / name)
+            target = stage / name
+            if populated and local is not None:
+                target.write_bytes(local)
+            elif suffix == 'source':
+                # Never fall back to a machine's unrelated or retired credential.
+                target.write_text('pending\n', encoding='ascii')
+            elif populated:
+                target.unlink(missing_ok=True)
+
+    secrets = home / 'secrets'
+    if _is_link(secrets):
+        raise HivemindError('Unsafe local secrets directory')
+    if secrets.exists():
+        if not secrets.is_dir():
+            raise HivemindError('Unsafe local secrets directory')
+        def fail_walk(error):
+            raise HivemindError(f'Cannot inspect local secrets: {error}') from error
+        for root, dirs, files in os.walk(secrets, followlinks=False, onerror=fail_walk):
+            for name in dirs + files:
+                item = Path(root) / name
+                if _is_link(item) or not (item.is_dir() or item.is_file()):
+                    raise HivemindError('Unsafe local secrets entry')
+        shutil.copytree(secrets, stage / 'secrets')
+
+
 def restore(cfg, source: Path, *, force: bool = False) -> dict:
     """Validate and rebuild in a sibling directory, then swap with rollback on failure."""
     import yaml
@@ -305,13 +478,14 @@ def restore(cfg, source: Path, *, force: bool = False) -> dict:
     from .core import Hivemind
     from .store import parse_markdown, write_doc
 
-    source = Path(source).expanduser().absolute()
-    home = Path(cfg.home).expanduser().absolute()
-    if source.is_symlink():
+    source = _io_path(Path(source).expanduser().absolute())
+    home = _io_path(Path(cfg.home).expanduser().absolute())
+    if _is_link(source):
         raise HivemindError(f"Restore source must not be a symlink: {source}")
-    if home.is_symlink() or (home.exists() and not home.is_dir()):
+    if _is_link(home) or (home.exists() and not home.is_dir()):
         raise HivemindError(f"Restore destination is not a directory: {home}")
-    if home.exists() and any(home.iterdir()) and not force:
+    populated = home.exists() and any(home.iterdir())
+    if populated and not force:
         raise HivemindError(f"{home} already contains data. Re-run with --force (it is moved aside, not deleted).")
     resolved_source, resolved_home = source.resolve(), home.resolve()
     if (resolved_source == resolved_home or resolved_home in resolved_source.parents
@@ -369,12 +543,11 @@ def restore(cfg, source: Path, *, force: bool = False) -> dict:
                 raise HivemindError("Restored index does not match document IDs and paths")
             with hm.index.transaction():
                 for doc_id, path in expected.items():
-                    final_path = Path(cfg.home) / Path(path).relative_to(stage)
+                    final_path = _display_path(home) / Path(path).relative_to(stage)
                     hm.index.db.execute("UPDATE docs SET path = ? WHERE id = ?", (str(final_path), doc_id))
         finally:
             hm.index.db.close()
-        if (home / "secrets").exists():
-            shutil.copytree(home / "secrets", stage / "secrets", symlinks=True)
+        _preserve_restore_state(home, stage, populated)
         if home.exists():
             moved = home.with_name(f"{home.name}.before-restore-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex}")
             os.replace(home, moved)
@@ -384,7 +557,7 @@ def restore(cfg, source: Path, *, force: bool = False) -> dict:
             if moved is not None:
                 os.replace(moved, home)
             raise
-        return {"restored_to": str(home), "from": str(source),
-                "previous_data": str(moved) if moved else None, "reindex": stats}
+        return {"restored_to": str(_display_path(home)), "from": str(_display_path(source)),
+                "previous_data": str(_display_path(moved)) if moved else None, "reindex": stats}
     finally:
         shutil.rmtree(stage, ignore_errors=True)

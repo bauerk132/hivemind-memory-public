@@ -8,7 +8,7 @@ from hivemind.core import Hivemind
 from hivemind.errors import PermissionDenied
 from hivemind.llm import LLM
 
-P = "agentscope"
+P = "sample-project"
 
 
 class FakeAnthropic:
@@ -22,10 +22,10 @@ class FakeAnthropic:
         self.calls.append(model)
         prompt = payload["messages"][0]["content"]
         if "haiku" in model:
-            text = "- AGS-004 accepted in round 4"
+            text = "- TASK-004 accepted in round 4"
         elif "opus" in model:
             ids = [line.split()[1] for line in prompt.splitlines() if line.startswith("### mem_")]
-            text = json.dumps({"summary_markdown": f"AgentScope: AGS-004 accepted [{ids[0]}].",
+            text = json.dumps({"summary_markdown": f"Sample project: TASK-004 accepted [{ids[0]}].",
                                "supersede": [{"id": ids[-1], "reason": "covered by summary"},
                                              {"id": "mem_bogus", "reason": "hallucinated id"}],
                                "new_memories": [{"type": "decision", "title": "Keep G2 reviewer on Sonnet",
@@ -46,8 +46,8 @@ def _hm(home, fake):
 
 
 def _seed(hm):
-    hm.write_memory(type="episode", title="AGS-004 round 3", project=P, agent="claude-primary", body="Retry fix landed.")
-    hm.write_memory(type="episode", title="AGS-004 round 4", project=P, agent="claude-primary", body="Accepted.")
+    hm.write_memory(type="episode", title="TASK-004 round 3", project=P, agent="claude-primary", body="Retry fix landed.")
+    hm.write_memory(type="episode", title="TASK-004 round 4", project=P, agent="claude-primary", body="Accepted.")
     return hm.write_memory(type="gotcha", title="Reviewer needs fresh context", project=P, agent="codex",
                            body="Spawn a new subagent each round.")
 
@@ -67,7 +67,7 @@ def test_haiku_compress_opus_plan_sonnet_review_then_apply(home):
     assert summ["meta"]["type"] == "summary" and summ["meta"]["model"] == "claude-opus-5-5"
     assert len(res["new_memories"]) == 1  # the 'summary' new_memory was filtered out
     assert len(res["superseded"]) == 1  # the hallucinated id was dropped
-    ctx = hm.context("agentscope status", project=P, agent="codex")["markdown"]
+    ctx = hm.context("sample-project status", project=P, agent="codex")["markdown"]
     assert "Project summary" in ctx and res["summary_id"] in ctx
 
 

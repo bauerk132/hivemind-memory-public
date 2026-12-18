@@ -103,7 +103,7 @@ def test_edit_while_embedding_is_preserved(hm, monkeypatch):
 
 @pytest.mark.parametrize("kind,key", [("summary", None), ("episode", "shared-session")])
 def test_reactivation_cannot_duplicate_live_record(hm, kind, key):
-    params = dict(type=kind, project="agentscope", agent="claude-primary", source_key=key)
+    params = dict(type=kind, project="sample-project", agent="claude-primary", source_key=key)
     old = hm.write_memory(title="First", **params)
     hm.update_memory(old["id"], expected_version=1, status="archived", agent="claude-primary")
     hm.write_memory(title="Second", **params)
@@ -142,3 +142,46 @@ def test_simultaneous_import_or_creation_is_idempotent(hm, make_hm, monkeypatch,
     assert len(set(ids)) == len(hm.index.docs()) == 1
     if kind == "inbox":
         assert len(list((hm.cfg.inbox_dir / ".processed").glob("*.md"))) == 1
+
+
+def test_inbox_retries_transient_rename_and_preserves_replacement(hm, monkeypatch):
+    from pathlib import Path
+    path = hm.cfg.inbox_dir / 'retry.md'
+    path.write_text('# Original\n\nSynthetic')
+    original = Path.rename
+    calls = []
+    def rename(self, target):
+        if self.name == 'retry.md':
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError('synthetic contention')
+        return original(self, target)
+    monkeypatch.setattr(Path, 'rename', rename)
+    assert hm._ingest_inbox([]) == 1 and len(calls) == 2
+    path.write_text('# First\n\nSynthetic')
+    calls.clear()
+    def replace_on_retry(self, target):
+        if self.name == 'retry.md':
+            path.write_text('# Replacement\n\nKeep this')
+            raise PermissionError('synthetic contention')
+        return original(self, target)
+    monkeypatch.setattr(Path, 'rename', replace_on_retry)
+    assert hm._ingest_inbox([]) == 0
+    assert 'Replacement' in path.read_text()
+
+
+def test_inbox_persistent_permission_error_is_not_swallowed(hm, monkeypatch):
+    from pathlib import Path
+    path = hm.cfg.inbox_dir / 'blocked.md'
+    path.write_text('# Blocked\n\nSynthetic')
+    original = Path.rename
+    calls = []
+    def denied(self, target):
+        if self.name == 'blocked.md':
+            calls.append(1)
+            raise PermissionError('synthetic persistent denial')
+        return original(self, target)
+    monkeypatch.setattr(Path, 'rename', denied)
+    with pytest.raises(PermissionError):
+        hm._ingest_inbox([])
+    assert len(calls) == 5 and path.exists()
